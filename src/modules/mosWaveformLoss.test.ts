@@ -761,5 +761,220 @@ test('Half-bridge .lib export includes both HS and passive body-diode LS with ph
   assert.ok(ls125.pCondW < ls25.pCondW, 'Passive LS body-diode Vsd conduction loss must decrease with Tj');
 });
 
+test('Low-side sync-rect with tall Qrr spike, LC ringing, negative-Vds dead-time freewheeling, and asymmetric high-duty off interval captures full Turn-On and Turn-Off windows', () => {
+  // 20 kHz (T=50us), high LS duty (~92%) with asymmetric off-state:
+  //   0..0.15us:    pre-gate Vds fall (48V -> -0.85V) while Ids ramps 0 -> -20A (negative overlap/Coss power ~ -240W)
+  //   0.15..0.55us: incoming dead-time DT_DN = 400ns (Vgs=0, Vds=-0.85V, Ids=-20A -> +17W)
+  //   0.55..0.70us: LS gate rise (0 -> 10V), Vds recovers -0.85V -> -0.20V (channel takeover)
+  //   0.70..46.00us: LS steady 3rd-quadrant ohmic conduction (45.3us, Vds=-0.20V, Ids=-20A -> +4.0W)
+  //   46.00..46.15us: LS gate fall (10V -> 0V), Vds drops -0.20V -> -0.85V
+  //   46.15..47.75us: outgoing dead-time DT_UP = 1.60us (Vgs=0, Vds=-0.85V, Ids=-20A -> +17W, E=27.2uJ)
+  //   47.75..47.95us: Vds rise (-0.85V -> 48V) + tall Qrr reverse-recovery spike (+30A -> ~1440W peak!)
+  //   47.95..48.35us: damped LC ringing (Vds = 48 + 5*exp(-t/120ns)*sin, Ids = 10*exp(-t/120ns)*cos -> multiple zero crossings)
+  //   48.35..50.00us: quiet Vbus blocking plateau (1.65us, Vds=48V, Ids=0A)
+  // Note: midpoint between LS gate fall (46.075us) and next LS gate rise (50.625us) is 48.35us, right at the end of ringing!
+  const cycles = 5;
+  const periodSec = 50e-6;
+  const dt = 10e-9;
+  const n = Math.floor((cycles * periodSec) / dt) + 1;
+  const t = new Float64Array(n);
+  const vgs = new Float32Array(n);
+  const vds = new Float32Array(n);
+  const ids = new Float32Array(n);
+
+  const vBus = 48;
+  const iLoad = 20;
+  const rds = 0.01;
+  const vsd = 0.85;
+  const vOn = -iLoad * rds; // -0.20V
+
+  for (let i = 0; i < n; i++) {
+    const ti = i * dt;
+    t[i] = ti;
+    const loc = ti % periodSec;
+
+    if (loc < 0.15e-6) {
+      const f = loc / 0.15e-6;
+      vgs[i] = 0;
+      vds[i] = vBus * (1 - f) + -vsd * f;
+      ids[i] = -iLoad * f;
+    } else if (loc < 0.55e-6) {
+      vgs[i] = 0;
+      vds[i] = -vsd;
+      ids[i] = -iLoad;
+    } else if (loc < 0.70e-6) {
+      const f = (loc - 0.55e-6) / 0.15e-6;
+      vgs[i] = 10 * f;
+      vds[i] = -vsd + (vOn - -vsd) * f;
+      ids[i] = -iLoad;
+    } else if (loc < 46.0e-6) {
+      vgs[i] = 10;
+      vds[i] = vOn;
+      ids[i] = -iLoad;
+    } else if (loc < 46.15e-6) {
+      const f = (loc - 46.0e-6) / 0.15e-6;
+      vgs[i] = 10 * (1 - f);
+      vds[i] = vOn + (-vsd - vOn) * f;
+      ids[i] = -iLoad;
+    } else if (loc < 47.75e-6) {
+      vgs[i] = 0;
+      vds[i] = -vsd;
+      ids[i] = -iLoad;
+    } else if (loc < 47.95e-6) {
+      const f = (loc - 47.75e-6) / 0.20e-6;
+      vgs[i] = 0;
+      vds[i] = -vsd + (vBus - -vsd) * f;
+      ids[i] = f < 0.35 ? -iLoad * (1 - f / 0.35) : 30 * Math.sin((Math.PI * (f - 0.35)) / 0.65);
+    } else if (loc < 48.35e-6) {
+      const tr = loc - 47.95e-6;
+      const env = Math.exp(-tr / 110e-9);
+      const w = 2 * Math.PI * 12e6; // 12 MHz LC ringing (~83ns period -> ~4.8 cycles)
+      vgs[i] = 0;
+      vds[i] = vBus + 5 * env * Math.sin(w * tr);
+      ids[i] = 10 * env * Math.cos(w * tr);
+    } else {
+      vgs[i] = 0;
+      vds[i] = vBus;
+      ids[i] = 0;
+    }
+  }
+
+  const mk = (id: string, name: string, unit: string, v: Float32Array): WaveformChannel =>
+    ({
+      id,
+      name,
+      unit,
+      t,
+      v,
+      rawT: t,
+      rawV: v,
+      color: '#22d3ee',
+      visible: true,
+    }) as unknown as WaveformChannel;
+
+  const res = analyzeMosWaveformLoss(
+    mk('vlgs_qrr', 'V(G_L,LS)', 'V', vgs),
+    mk('vlds_qrr', 'V(HS,LS)', 'V', vds),
+    mk('ilds_qrr', 'Id(M_L)', 'A', ids)
+  );
+  assert.equal(res.valid, true);
+  assert.equal(res.pFreewheelW, 0, 'merged sync-rect must absorb all dead-time freewheeling');
+  assert.ok(Math.abs(res.conservationResidualJ) < 1e-11, `conservation residual ${res.conservationResidualJ}`);
+  assert.ok(
+    Math.abs(res.pUnclassifiedW) < 0.15,
+    `unclassified power should be near zero (no missed freewheel/overlap/ringing), got ${res.pUnclassifiedW.toFixed(3)}W`
+  );
+
+  const turnOnEvs = res.events.filter((e) => e.type === 'turn_on');
+  const turnOffEvs = res.events.filter((e) => e.type === 'turn_off');
+  assert.ok(turnOnEvs.length >= 3 && turnOffEvs.length >= 3);
+
+  const avgOnNs = (turnOnEvs.reduce((s, e) => s + (e.tEnd - e.tStart), 0) / turnOnEvs.length) * 1e9;
+  const avgOffNs = (turnOffEvs.reduce((s, e) => s + (e.tEnd - e.tStart), 0) / turnOffEvs.length) * 1e9;
+  // Turn-On must span pre-gate Vds fall (150ns) + DT_DN (400ns) + gate rise/takeover (150ns) ≈ 700ns
+  assert.ok(avgOnNs >= 600 && avgOnNs <= 1100, `expected LS Turn-On ~700ns, got ${avgOnNs.toFixed(1)}ns`);
+  // Turn-Off must span gate fall (150ns) + DT_UP (1600ns) + Vds rise/Qrr (200ns) + LC ringing tail (~300ns) ≈ 2250ns
+  assert.ok(avgOffNs >= 2100 && avgOffNs <= 3100, `expected LS Turn-Off ~2250ns, got ${avgOffNs.toFixed(1)}ns`);
+
+  // Steady ohmic conduction: 45.3us / 50us * 4.0W = 3.624W
+  assert.ok(Math.abs(res.pCondW - 3.624) < 0.25, `expected pCondW ~3.62W, got ${res.pCondW.toFixed(3)}W`);
+});
+
+test('Passive always-OFF body-diode low-side with slow di/dt pre-recovery ramp and damped LC ringing tail captures full reverse-recovery window', () => {
+  const cycles = 5;
+  const periodSec = 50e-6;
+  const dt = 10e-9;
+  const n = Math.floor((cycles * periodSec) / dt) + 1;
+  const t = new Float64Array(n);
+  const vhgs = new Float32Array(n);
+  const vlgs = new Float32Array(n);
+  const vlds = new Float32Array(n);
+  const ilds = new Float32Array(n);
+
+  const vBus = 48;
+  const iLoad = 15;
+  const vsd = 0.9;
+
+  for (let i = 0; i < n; i++) {
+    const ti = i * dt;
+    t[i] = ti;
+    const loc = ti % periodSec;
+    vlgs[i] = 0; // Always OFF
+
+    if (loc < 0.35e-6) {
+      // Slow di/dt ramp-down of freewheeling current (-15A -> 0A) over 350ns (> old 200ns cap)
+      const f = loc / 0.35e-6;
+      vhgs[i] = 3 * f;
+      vlds[i] = -vsd;
+      ilds[i] = -iLoad * (1 - f);
+    } else if (loc < 0.47e-6) {
+      // Vds rises -0.9V -> 48V + +18A Qrr peak over 120ns
+      const f = (loc - 0.35e-6) / 0.12e-6;
+      vhgs[i] = 3 + 7 * f;
+      vlds[i] = -vsd + (vBus + vsd) * f;
+      ilds[i] = 18 * Math.sin(Math.PI * f);
+    } else if (loc < 0.80e-6) {
+      // 330ns damped LC ringing with multiple zero-crossings
+      const tr = loc - 0.47e-6;
+      const env = Math.exp(-tr / 110e-9);
+      const w = 2 * Math.PI * 14e6;
+      vhgs[i] = 10;
+      vlds[i] = vBus + 4 * env * Math.sin(w * tr);
+      ilds[i] = 12 * env * Math.cos(w * tr);
+    } else if (loc < 20e-6) {
+      vhgs[i] = 10;
+      vlds[i] = vBus;
+      ilds[i] = 0;
+    } else if (loc < 20.15e-6) {
+      const f = (loc - 20e-6) / 0.15e-6;
+      vhgs[i] = 10 * (1 - f);
+      vlds[i] = vBus * (1 - f) - vsd * f;
+      ilds[i] = -iLoad * f;
+    } else {
+      vhgs[i] = 0;
+      vlds[i] = -vsd;
+      ilds[i] = -iLoad;
+    }
+  }
+
+  const mk = (id: string, name: string, unit: string, v: Float32Array): WaveformChannel =>
+    ({
+      id,
+      name,
+      unit,
+      t,
+      v,
+      rawT: t,
+      rawV: v,
+      color: '#22d3ee',
+      visible: true,
+    }) as unknown as WaveformChannel;
+
+  const res = analyzeMosWaveformLoss(
+    mk('vlgs_rr', 'V(G_L,GND)', 'V', vlgs),
+    mk('vlds_rr', 'V(SW,GND)', 'V', vlds),
+    mk('ilds_rr', 'Id(M_L)', 'A', ilds),
+    { oppositeVgsCh: mk('vhgs_rr', 'V(G_H,SW)', 'V', vhgs) }
+  );
+  assert.equal(res.valid, true);
+  assert.equal(res.isPassiveBodyDiode, true);
+  assert.equal(res.pCondW, 0);
+  assert.ok(Math.abs(res.conservationResidualJ) < 1e-11);
+  // Passive diode turn-on (Vds falling +48V -> -0.9V with Ids < 0) has negative Coss discharge (~ -0.30W);
+  // verify ZERO positive Qrr/ringing/freewheeling energy leaked into unclassified!
+  assert.ok(
+    res.pUnclassifiedW <= 0.05 && res.pUnclassifiedW > -0.45,
+    `expected no positive unclassified leak, got ${res.pUnclassifiedW.toFixed(3)}W`
+  );
+  assert.ok(res.pFreewheelW > 7.4 && res.pFreewheelW < 8.6, `expected pFreewheelW ~8.0W, got ${res.pFreewheelW.toFixed(3)}W`);
+  assert.ok(res.pTurnOffW > 0.5, `expected passive RR pTurnOffW > 0.5W, got ${res.pTurnOffW.toFixed(3)}W`);
+
+  const rrEvs = res.events.filter((e) => e.type === 'turn_off');
+  assert.ok(rrEvs.length >= 3);
+  const avgRrNs = (rrEvs.reduce((s, e) => s + (e.tEnd - e.tStart), 0) / rrEvs.length) * 1e9;
+  assert.ok(avgRrNs >= 580, `expected passive RR window >= 580ns (350ns ramp + 120ns rise + ringing), got ${avgRrNs.toFixed(1)}ns`);
+});
+
+
 
 

@@ -1009,29 +1009,40 @@ export function evaluatePassiveDiodeReverseRecoveryEvent(opts: {
   while (vRiseStartIdx > s0 && Number.isFinite(vds[vRiseStartIdx]) && vds[vRiseStartIdx] > vLoCut) {
     vRiseStartIdx--;
   }
-  // Step slightly earlier if reverse-recovery current already started ramping up from negative freewheel toward 0
-  let preFreewheelIds = 0;
-  let preCount = 0;
-  const preScanStart = Math.max(s0, vRiseStartIdx - 25);
+  // Estimate pre-recovery negative freewheel current & forward-drop voltage plateau
+  const preIdsVals: number[] = [];
+  const preVdsVals: number[] = [];
+  const preScanStart = Math.max(s0, vRiseStartIdx - 60);
   for (let i = preScanStart; i < vRiseStartIdx; i++) {
     if (Number.isFinite(ids[i]) && ids[i] < -0.1 && Number.isFinite(vds[i]) && vds[i] < vLoCut) {
-      preFreewheelIds += Math.abs(ids[i]);
-      preCount++;
+      preIdsVals.push(Math.abs(ids[i]));
+      preVdsVals.push(vds[i]);
     }
   }
-  const iLoadLocalA = preCount > 0 ? preFreewheelIds / preCount : 0;
+  preIdsVals.sort((a, b) => a - b);
+  preVdsVals.sort((a, b) => a - b);
+  const iLoadLocalA = preIdsVals.length > 0 ? preIdsVals[preIdsVals.length >> 1] : 0;
+  const vFwPlateauV = preVdsVals.length > 0 ? preVdsVals[preVdsVals.length >> 1] : 0;
 
   let startIdx = vRiseStartIdx;
   if (iLoadLocalA > 0.2) {
-    // Walk back while Ids is still ramping above 90% of negative freewheel level (within 200ns cap)
-    const tCap = time[vRiseStartIdx] - 200e-9;
-    while (
-      startIdx > s0 &&
-      time[startIdx - 1] >= tCap &&
-      Number.isFinite(ids[startIdx - 1]) &&
-      ids[startIdx - 1] > -0.92 * iLoadLocalA &&
-      vds[startIdx - 1] > -3.0
-    ) {
+    // Walk back across the entire di/dt ramp-up from negative freewheel plateau (up to 1.5 us cap)
+    // and across Vds rising off its negative forward-drop plateau; require 2 consecutive settled freewheel samples to stop.
+    const tCap = time[vRiseStartIdx] - 1.5e-6;
+    let settledPreCount = 0;
+    while (startIdx > s0 && time[startIdx - 1] >= tCap) {
+      const iPrev = ids[startIdx - 1];
+      const vPrev = vds[startIdx - 1];
+      if (!Number.isFinite(iPrev) || !Number.isFinite(vPrev)) break;
+      const isBackOnFreewheelPlateau =
+        iPrev <= -0.92 * iLoadLocalA &&
+        vPrev <= Math.min(vLoCut, vFwPlateauV + 0.25);
+      if (isBackOnFreewheelPlateau) {
+        settledPreCount++;
+        if (settledPreCount >= 2) break;
+      } else {
+        settledPreCount = 0;
+      }
       startIdx--;
     }
   }
@@ -1042,7 +1053,8 @@ export function evaluatePassiveDiodeReverseRecoveryEvent(opts: {
   }
 
   // Find peak instantaneous |P(t)| inside [startIdx, s1] near the recovery pulse
-  const maxEndCapT = Math.min(time[s1], time[v90Idx] + Math.max(500e-9, 5 * Math.max(10e-9, time[v90Idx] - time[startIdx])));
+  const riseDurSec = Math.max(15e-9, time[v90Idx] - time[startIdx]);
+  const maxEndCapT = Math.min(time[s1], time[v90Idx] + Math.max(1.5e-6, 8 * riseDurSec));
   const tailScanLimit = findIndexAtOrBeforeTime(time, maxEndCapT, v90Idx, s1);
 
   let pPeakW = 0;
@@ -1055,23 +1067,53 @@ export function evaluatePassiveDiodeReverseRecoveryEvent(opts: {
     }
   }
 
-  const settleHoldSec = (params?.minSettleHoldNs ?? 8) * 1e-9;
-  const pTailThreshW = Math.max(0.02 * pPeakW, 0.008 * vBusSteadyV * Math.max(0.2, iLoadLocalA), 0.05);
+  // Prefix sum of absolute power over [startIdx, tailScanLimit] for tail residual energy verification
+  // so damped LC ringing zero-crossings never cut off the reverse-recovery tail prematurely.
+  const scanLen = tailScanLimit - startIdx + 1;
+  const prefAbsP = new Float64Array(scanLen);
+  for (let k = 1; k < scanLen; k++) {
+    const idx = startIdx + k;
+    const dt = Math.max(0, time[idx] - time[idx - 1]);
+    const p0 = Math.abs((vds[idx - 1] || 0) * (ids[idx - 1] || 0));
+    const p1 = Math.abs((vds[idx] || 0) * (ids[idx] || 0));
+    prefAbsP[k] = prefAbsP[k - 1] + 0.5 * (p0 + p1) * dt;
+  }
+  const eCoreAbsJ = Math.max(
+    1e-12,
+    prefAbsP[Math.min(scanLen - 1, Math.max(v90Idx, pPeakIdx) - startIdx)],
+    pPeakW * riseDurSec * 0.25
+  );
+  const tailAbsFrac = Math.max(0.005, Math.min(0.15, params?.tailAbsEnergyFrac ?? 0.025));
+  const tailHorizonSec = Math.max(250e-9, 5 * riseDurSec);
+
+  const settleHoldSec = Math.max(15e-9, (params?.minSettleHoldNs ?? 8) * 1e-9);
+  const pTailThreshW = Math.max(0.012 * pPeakW, 0.005 * vBusSteadyV * Math.max(0.2, iLoadLocalA), 0.05);
   let endIdx = Math.min(tailScanLimit, Math.max(v90Idx, pPeakIdx));
   let quietStartT: number | null = null;
+  let foundRight = false;
   for (let i = endIdx; i <= tailScanLimit; i++) {
     const pAbs = Math.abs((vds[i] || 0) * (ids[i] || 0));
-    const vSettled = Number.isFinite(vds[i]) && vds[i] >= 0.70 * vBusSteadyV;
+    const vSettled = Number.isFinite(vds[i]) && vds[i] >= 0.78 * vBusSteadyV;
     if (vSettled && pAbs <= pTailThreshW) {
       if (quietStartT === null) quietStartT = time[i];
       if (time[i] - quietStartT >= settleHoldSec) {
-        endIdx = i;
-        break;
+        const kCur = i - startIdx;
+        const tHoriz = Math.min(time[tailScanLimit], time[i] + tailHorizonSec);
+        const hIdx = Math.min(scanLen - 1, findIndexAtOrBeforeTime(time, tHoriz, i, tailScanLimit) - startIdx);
+        const remAbsJ = Math.max(0, prefAbsP[hIdx] - prefAbsP[kCur]);
+        if (remAbsJ / eCoreAbsJ <= tailAbsFrac || i === tailScanLimit) {
+          endIdx = i;
+          foundRight = true;
+          break;
+        }
       }
     } else {
       quietStartT = null;
       endIdx = i;
     }
+  }
+  if (!foundRight) {
+    endIdx = tailScanLimit;
   }
   if (endIdx <= startIdx) {
     endIdx = Math.min(s1, startIdx + 1);
@@ -1457,15 +1499,31 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
         v90Idx = vdsRiseAfterGate90Idx;
         thrStartIdx = Math.max(w0, Math.min(gateIdx, gStart));
         const absTailA = Math.max(0.08, endTailFrac * Math.max(1, iRefOff));
+        // Require sustained quiet settling (Vds settled at bus & |Ids| <= absTailA for minSettleHoldSec)
+        // so LC ringing zero-crossings during reverse recovery never prematurely cut off the window.
         let settleIdx = vdsRiseAfterGate90Idx;
-        while (settleIdx < w1 && (!Number.isFinite(ids[settleIdx]) || Math.abs(ids[settleIdx]) > absTailA)) {
-          settleIdx++;
+        let quietSinceT: number | null = null;
+        let settledOk = false;
+        for (let j = vdsRiseAfterGate90Idx; j <= w1; j++) {
+          const vOk = Number.isFinite(vds[j]) && vds[j] >= 0.78 * vBusSteadyV;
+          const iOk = Number.isFinite(ids[j]) && Math.abs(ids[j]) <= absTailA;
+          if (vOk && iOk) {
+            if (quietSinceT === null) quietSinceT = time[j];
+            if (time[j] - quietSinceT >= minSettleHoldSec || j === w1) {
+              settleIdx = j;
+              settledOk = true;
+              break;
+            }
+          } else {
+            quietSinceT = null;
+            settleIdx = j;
+          }
         }
-        if (settleIdx >= w1 && Number.isFinite(ids[w1]) && Math.abs(ids[w1]) > absTailA) {
+        if (!settledOk) {
           let minAbs = Infinity;
           let minAbsIdx = vdsRiseAfterGate90Idx;
           for (let j = vdsRiseAfterGate90Idx; j <= w1; j++) {
-            if (Number.isFinite(ids[j]) && Math.abs(ids[j]) < minAbs) {
+            if (Number.isFinite(vds[j]) && vds[j] >= 0.70 * vBusSteadyV && Number.isFinite(ids[j]) && Math.abs(ids[j]) < minAbs) {
               minAbs = Math.abs(ids[j]);
               minAbsIdx = j;
             }
@@ -1675,6 +1733,24 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       while (rawEndIdx < w1 && Number.isFinite(vgs[rawEndIdx]) && vgs[rawEndIdx] < vgsMidV * 1.35) {
         rawEndIdx++;
       }
+      // If incoming body-diode freewheeling occurred (negative Vds = -Vsd), ensure the window does not stop
+      // before Vds recovers from the diode forward drop up to the ohmic 3rd-quadrant conduction plateau.
+      if (mergeFreewheel && hasIncomingFreewheel) {
+        let settledOhmicVds = vdsOnSettled;
+        if (tailVds.length >= 3) {
+          settledOhmicVds = tailVds[tailVds.length >> 1]; // preserve signed ohmic Vds (may be slightly negative)
+        }
+        const recoveryThreshV = Math.min(-0.12, settledOhmicVds - 0.15);
+        const recoveryCapT = Math.min(time[w1], time[rawEndIdx] + 2e-6);
+        while (
+          rawEndIdx < w1 &&
+          time[rawEndIdx] < recoveryCapT &&
+          Number.isFinite(vds[rawEndIdx]) &&
+          vds[rawEndIdx] < recoveryThreshV
+        ) {
+          rawEndIdx++;
+        }
+      }
       rawEndIdx = Math.min(w1, Math.max(thrStartIdx + 1, rawEndIdx));
     } else {
       while (rawEndIdx < w1 && (!Number.isFinite(vds[rawEndIdx]) || vds[rawEndIdx] > v2Thresh)) {
@@ -1829,11 +1905,14 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
     }
   }
 
-  // 4) Main power pulse & peak excess power evaluation (covers delayed Vds commutation & merged freewheel)
+  // 4) Main power pulse & peak excess power evaluation (covers delayed Vds commutation, negative Coss/overlap & merged freewheel)
   const searchPeak0 = Math.max(w0, Math.min(thrStartIdx, gateIdx, v90Idx) - 4);
   const searchPeak1 = Math.min(w1, Math.max(thrEndIdx, gateIdx, v90Idx) + 4);
   let peakIdx = Math.max(w0, Math.min(w1, Math.round(0.5 * (thrStartIdx + thrEndIdx))));
   let pPeakW = 0;
+  let pPeakAbsW = 0;
+  let peakAbsIdx = peakIdx;
+  let pFreewheelPeakW = 0;
   for (let j = searchPeak0; j <= searchPeak1; j++) {
     if (!Number.isFinite(vds[j]) || !Number.isFinite(ids[j])) continue;
     const pj = vds[j] * ids[j];
@@ -1842,6 +1921,24 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       pPeakW = exc;
       peakIdx = j;
     }
+    const excAbs = Math.max(Math.abs(pj - pBaseLeftW), Math.abs(pj - pBaseRightW), Math.abs(pj));
+    if (excAbs > pPeakAbsW) {
+      pPeakAbsW = excAbs;
+      peakAbsIdx = j;
+    }
+    if (
+      Number.isFinite(vgs[j]) &&
+      vgs[j] < vgsMidV * 0.7 &&
+      vds[j] < -0.15 &&
+      ids[j] < -0.05 &&
+      pj > pFreewheelPeakW
+    ) {
+      pFreewheelPeakW = pj;
+    }
+  }
+  const effectivePeakW = Math.max(pPeakW, pPeakAbsW);
+  if (pPeakW < 0.25 && pPeakAbsW > pPeakW) {
+    peakIdx = peakAbsIdx;
   }
 
   const pNominalScaleW = vBusSteadyV * Math.max(0.1, Math.abs(iLoadLocalA));
@@ -1858,19 +1955,62 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
   const hasMergedFreewheelOrVds =
     mergeFreewheel &&
     ((type === 'turn_off' && (hasRealVdsRise || hasOutgoingFreewheel)) ||
-      (type === 'turn_on' && hasIncomingFreewheel));
+      (type === 'turn_on' && (hasIncomingFreewheel || hasPreGateVdsFall)));
   const runPowerTail =
     windowMode === 'power_tail' &&
     w1 > w0 + 1 &&
     ((!isZvsSoft && !weakPulseUncertain) ||
-      (hasMergedFreewheelOrVds && pPeakW >= Math.max(0.25, 0.35 * Math.max(Math.abs(pBaseLeftW), Math.abs(pBaseRightW)))));
+      (hasMergedFreewheelOrVds &&
+        effectivePeakW >= Math.max(0.25, 0.35 * Math.max(Math.abs(pBaseLeftW), Math.abs(pBaseRightW)))));
 
   // 5) Power main-pulse + absolute tail-energy convergence windowing (`power_tail` mode)
   if (runPowerTail) {
-    const pThresh = isZvsSoft
-      ? Math.max(0.03 * pPeakW, 0.12)
+    const pThreshBase = isZvsSoft
+      ? Math.max(0.03 * effectivePeakW, 0.12)
       : Math.max(0.03 * pPeakW, 0.005 * pNominalScaleW, 0.15);
-    const deadband = 0.5 * pThresh;
+
+    // Separate left/right thresholds when dead-time freewheeling coexists with a tall reverse-recovery or Vds-fall spike,
+    // so a 500W Qrr spike NEVER raises the threshold above a 15W negative-Vds dead-time freewheel plateau or low-amplitude tail.
+    let pThreshLeft = pThreshBase;
+    let pThreshRight = pThreshBase;
+    if (mergeFreewheel && isZvsSoft) {
+      const fwRefW = Math.max(pFreewheelPeakW, Math.abs(pBaseLeftW), Math.abs(pBaseRightW), 1.0);
+      if (type === 'turn_off') {
+        if (hasOutgoingFreewheel) {
+          pThreshLeft = Math.min(pThreshBase, Math.max(0.08 * fwRefW, 0.12 * Math.abs(pBaseLeftW), 0.15));
+        }
+        if (hasRealVdsRise) {
+          pThreshRight = Math.min(pThreshBase, Math.max(0.015 * effectivePeakW, 0.006 * pNominalScaleW, 0.12));
+        }
+      } else {
+        if (hasPreGateVdsFall || hasIncomingFreewheel) {
+          pThreshLeft = Math.min(pThreshBase, Math.max(0.02 * effectivePeakW, 0.006 * pNominalScaleW, 0.12));
+        }
+        if (hasIncomingFreewheel) {
+          pThreshRight = Math.min(pThreshBase, Math.max(0.08 * fwRefW, 0.12 * Math.abs(pBaseRightW), 0.15));
+        }
+      }
+    }
+    const deadbandLeft = 0.5 * pThreshLeft;
+    const deadbandRight = 0.5 * pThreshRight;
+
+    // Physical-state non-termination locks: never stop a switching window mid-Vds-transition or mid-dead-time-freewheel
+    const isVdsMidTransition = (idx: number): boolean => {
+      const vd = vds[idx];
+      return Number.isFinite(vd) && vd > Math.max(0.10 * vBusSteadyV, 0.4) && vd < 0.82 * vBusSteadyV;
+    };
+    const isNegativeFreewheelPoint = (idx: number): boolean => {
+      const vg = vgs[idx];
+      const vd = vds[idx];
+      const idVal = ids[idx];
+      return (
+        Number.isFinite(vg) &&
+        Number.isFinite(vd) &&
+        Number.isFinite(idVal) &&
+        vg < vgsMidV * 0.7 &&
+        ((vd < -0.15 && idVal < -0.05) || (vd < 0.25 * vBusSteadyV && idVal < -0.15))
+      );
+    };
 
     // When legacy mergeFreewheel=false, stop before third-quadrant freewheeling;
     // under default mergeFreewheel=true, let power_tail seamlessly include the entire dead-time freewheel plateau!
@@ -1913,8 +2053,8 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       const eR = pj - pBaseRightW;
       excLeftArr[k] = eL;
       excRightArr[k] = eR;
-      absDeadLeft[k] = Math.max(0, Math.abs(eL) - deadband);
-      absDeadRight[k] = Math.max(0, Math.abs(eR) - deadband);
+      absDeadLeft[k] = Math.max(0, Math.abs(eL) - deadbandLeft);
+      absDeadRight[k] = Math.max(0, Math.abs(eR) - deadbandRight);
     }
 
     // Prefix sums of absolute deadbanded excess energy (Joules) for O(1) horizon queries
@@ -1926,44 +2066,66 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       prefAbsR[k] = prefAbsR[k - 1] + 0.5 * (absDeadRight[k - 1] + absDeadRight[k]) * dt;
     }
 
+    const isLowSideOrFreewheel = isZvsSoft || hasOutgoingFreewheel || hasIncomingFreewheel;
     const thrCoreSigned = integrateSignedPowerExact(time, vds, ids, thrTStart, thrTEnd).energySignedJ;
     const thrCoreDur = Math.max(15e-9, thrTEnd - thrTStart);
     const ePulseRefJ = Math.max(
       1e-12,
       Math.abs(thrCoreSigned),
-      pPeakW * thrCoreDur * 0.25
+      (isLowSideOrFreewheel ? effectivePeakW : pPeakW) * thrCoreDur * 0.25
     );
-    const tailHorizonSec = Math.max(200e-9, 5 * thrCoreDur);
+    const tailHorizonSec = Math.max(isLowSideOrFreewheel ? 250e-9 : 200e-9, 5 * thrCoreDur);
+    const rightSettleHoldSec =
+      mergeFreewheel && isZvsSoft && type === 'turn_off' && hasRealVdsRise
+        ? Math.max(minSettleHoldSec, 15e-9)
+        : minSettleHoldSec;
 
     const peakLocal = Math.max(0, Math.min(spanLen - 1, peakIdx - effW0));
 
     // Anchor left walk so a tall Qrr/ringing spike can never stop short of a flat dead-time freewheel plateau
+    // or cut inside a Vds falling edge.
     let leftWalkStart = peakLocal;
     if (mergeFreewheel) {
       if (type === 'turn_off' && (hasOutgoingFreewheel || isZvsSoft)) {
-        leftWalkStart = Math.max(0, Math.min(peakLocal, gateIdx - effW0));
-      } else if (type === 'turn_on' && hasPreGateVdsFall && hasIncomingFreewheel) {
-        leftWalkStart = Math.max(0, Math.min(peakLocal, v90Idx - effW0));
+        leftWalkStart = Math.max(0, Math.min(peakLocal, thrStartIdx - effW0, gateIdx - effW0));
+      } else if (type === 'turn_on' && (hasPreGateVdsFall || hasIncomingFreewheel)) {
+        leftWalkStart = Math.max(
+          0,
+          Math.min(peakLocal, thrStartIdx - effW0, hasPreGateVdsFall ? v90Idx - effW0 : peakLocal)
+        );
       }
     }
 
-    // Left boundary: walk left from leftWalkStart until |excL| <= pThresh holds for minSettleHoldSec
-    // (or across an adaptive coarse quiet step) AND remaining left horizon absolute energy <= tailAbsEnergyFrac.
+    const isLeftSampleForbidden = (globalIdx: number): boolean => {
+      if (!mergeFreewheel || !isLowSideOrFreewheel) return false;
+      if (type === 'turn_off' && (hasOutgoingFreewheel || isZvsSoft)) {
+        if (isNegativeFreewheelPoint(globalIdx) || isVdsMidTransition(globalIdx)) return true;
+      }
+      if (type === 'turn_on' && hasPreGateVdsFall) {
+        const vd = vds[globalIdx];
+        if (Number.isFinite(vd) && vd < 0.85 * vBusSteadyV) return true;
+      }
+      return false;
+    };
+
+    // Left boundary: walk left from leftWalkStart until |excL| <= pThreshLeft holds for minSettleHoldSec
+    // (or across an adaptive coarse quiet step), physical state is settled, AND remaining left horizon absolute energy <= tailAbsEnergyFrac.
     let ptStartIdx = Math.max(effW0, Math.min(peakIdx, thrStartIdx));
     let ptTStart = thrTStart;
     let foundLeft = false;
     for (let k = leftWalkStart; k >= 0; k--) {
-      if (Math.abs(excLeftArr[k]) > pThresh) continue;
+      if (isLeftSampleForbidden(effW0 + k)) continue;
+      if (Math.abs(excLeftArr[k]) > pThreshLeft) continue;
       // Check quiet hold walking further left from k
       const tAtK = time[effW0 + k];
       let quietHoldOk = k === 0;
       if (!quietHoldOk) {
         const dtPrev = tAtK - time[effW0 + k - 1];
-        if (dtPrev >= minSettleHoldSec && Math.abs(excLeftArr[k - 1]) <= pThresh) {
+        if (dtPrev >= minSettleHoldSec && Math.abs(excLeftArr[k - 1]) <= pThreshLeft && !isLeftSampleForbidden(effW0 + k - 1)) {
           quietHoldOk = true;
         } else {
           let m = k - 1;
-          while (m >= 0 && Math.abs(excLeftArr[m]) <= pThresh) {
+          while (m >= 0 && Math.abs(excLeftArr[m]) <= pThreshLeft && !isLeftSampleForbidden(effW0 + m)) {
             if (tAtK - time[effW0 + m] >= minSettleHoldSec || m === 0) {
               quietHoldOk = true;
               break;
@@ -1979,10 +2141,10 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       const remLeftAbsJ = Math.max(0, prefAbsL[k] - prefAbsL[hIdxL]);
       if (remLeftAbsJ / ePulseRefJ <= tailAbsEnergyFrac || k === 0) {
         ptStartIdx = effW0 + k;
-        if (k < leftWalkStart && Math.abs(excLeftArr[k + 1]) > pThresh) {
+        if (k < leftWalkStart && Math.abs(excLeftArr[k + 1]) > pThreshLeft) {
           const y0 = Math.abs(excLeftArr[k]);
           const y1 = Math.abs(excLeftArr[k + 1]);
-          const frac = Math.abs(y1 - y0) > 1e-12 ? Math.max(0, Math.min(1, (pThresh - y0) / (y1 - y0))) : 0;
+          const frac = Math.abs(y1 - y0) > 1e-12 ? Math.max(0, Math.min(1, (pThreshLeft - y0) / (y1 - y0))) : 0;
           ptTStart = time[effW0 + k] + frac * (time[effW0 + k + 1] - time[effW0 + k]);
         } else {
           ptTStart = time[ptStartIdx];
@@ -2001,7 +2163,10 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
     if (type === 'turn_off') {
       minRightLocal = Math.max(peakLocal, Math.min(spanLen - 1, v90Idx - effW0));
     } else if (isZvsSoft) {
-      minRightLocal = Math.max(peakLocal, Math.min(spanLen - 1, gateIdx - effW0));
+      minRightLocal = Math.max(
+        peakLocal,
+        Math.min(spanLen - 1, Math.max(gateIdx, hasIncomingFreewheel ? thrEndIdx : gateIdx) - effW0)
+      );
     } else {
       let v25Local = peakLocal;
       while (v25Local < spanLen - 1 && (!Number.isFinite(vds[effW0 + v25Local]) || vds[effW0 + v25Local] > 0.25 * vBusSteadyV)) {
@@ -2010,21 +2175,38 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       minRightLocal = Math.max(peakLocal, v25Local);
     }
 
+    const isRightSampleForbidden = (globalIdx: number): boolean => {
+      if (!mergeFreewheel || !isLowSideOrFreewheel) return false;
+      if (type === 'turn_off' && hasRealVdsRise) {
+        const vd = vds[globalIdx];
+        if ((Number.isFinite(vd) && vd < 0.78 * vBusSteadyV) || isNegativeFreewheelPoint(globalIdx)) {
+          return true;
+        }
+      }
+      if (type === 'turn_on' && isZvsSoft && hasIncomingFreewheel) {
+        if (isNegativeFreewheelPoint(globalIdx) || isVdsMidTransition(globalIdx)) return true;
+        const vg = vgs[globalIdx];
+        if (Number.isFinite(vg) && vg < vgsMidV) return true;
+      }
+      return false;
+    };
+
     let ptEndIdx = Math.min(effW1, Math.max(ptStartIdx + 1, thrEndIdx));
     let ptTEnd = thrTEnd;
     let foundRight = false;
     for (let k = minRightLocal; k < spanLen; k++) {
-      if (Math.abs(excRightArr[k]) > pThresh) continue;
+      if (isRightSampleForbidden(effW0 + k)) continue;
+      if (Math.abs(excRightArr[k]) > pThreshRight) continue;
       const tAtK = time[effW0 + k];
       let quietHoldOk = k === spanLen - 1;
       if (!quietHoldOk) {
         const dtNext = time[effW0 + k + 1] - tAtK;
-        if (dtNext >= minSettleHoldSec && Math.abs(excRightArr[k + 1]) <= pThresh) {
+        if (dtNext >= rightSettleHoldSec && Math.abs(excRightArr[k + 1]) <= pThreshRight && !isRightSampleForbidden(effW0 + k + 1)) {
           quietHoldOk = true;
         } else {
           let m = k + 1;
-          while (m < spanLen && Math.abs(excRightArr[m]) <= pThresh) {
-            if (time[effW0 + m] - tAtK >= minSettleHoldSec || m === spanLen - 1) {
+          while (m < spanLen && Math.abs(excRightArr[m]) <= pThreshRight && !isRightSampleForbidden(effW0 + m)) {
+            if (time[effW0 + m] - tAtK >= rightSettleHoldSec || m === spanLen - 1) {
               quietHoldOk = true;
               break;
             }
@@ -2041,10 +2223,10 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
       if (remFrac <= tailAbsEnergyFrac || k === spanLen - 1) {
         ptEndIdx = effW0 + k;
         tailResidualAbsFrac = remFrac;
-        if (k > minRightLocal && Math.abs(excRightArr[k - 1]) > pThresh) {
+        if (k > minRightLocal && Math.abs(excRightArr[k - 1]) > pThreshRight) {
           const y0 = Math.abs(excRightArr[k - 1]);
           const y1 = Math.abs(excRightArr[k]);
-          const frac = Math.abs(y1 - y0) > 1e-12 ? Math.max(0, Math.min(1, (pThresh - y0) / (y1 - y0))) : 1;
+          const frac = Math.abs(y1 - y0) > 1e-12 ? Math.max(0, Math.min(1, (pThreshRight - y0) / (y1 - y0))) : 1;
           ptTEnd = time[effW0 + k - 1] + frac * (time[effW0 + k] - time[effW0 + k - 1]);
         } else {
           ptTEnd = time[ptEndIdx];
@@ -2057,9 +2239,9 @@ export function evaluateSwitchingEvent(input: EvaluateSingleSwitchingEventInput)
     if (!foundRight) {
       ptEndIdx = effW1;
       ptTEnd = time[effW1];
-      const remLast = Math.abs(excRightArr[spanLen - 1]) / Math.max(1e-9, pPeakW);
+      const remLast = Math.abs(excRightArr[spanLen - 1]) / Math.max(1e-9, effectivePeakW);
       tailResidualAbsFrac = Math.min(1, remLast);
-      if (effW1 === w1 && Math.abs(excRightArr[spanLen - 1]) > pThresh * 1.5) {
+      if (effW1 === w1 && Math.abs(excRightArr[spanLen - 1]) > pThreshRight * 1.5) {
         truncated = true;
         qualityNotes.push('尾部功率在相邻事件约束边界前尚未收敛回稳，积分窗口可能受相邻脉冲截断。');
       }

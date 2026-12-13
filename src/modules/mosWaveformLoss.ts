@@ -213,7 +213,7 @@ function classifyNonSwitchingSample(
   }
   if (
     vgsVal < vgsLoThreshV &&
-    ((vdsVal < -0.15 && idsVal < -0.05) ||
+    ((vdsVal < -0.15 && (idsVal < -0.05 || vdsVal * idsVal > 0.15)) ||
       (idsVal < -freewheelCurrentThreshA && vdsVal < freewheelVdsMaxFrac * vBusSteadyV))
   ) {
     return 'freewheel';
@@ -426,6 +426,44 @@ export function analyzeMosWaveformLoss(
     return Math.max(idxA, Math.min(idxB, findIndexAtOrAfterTime(time, tMid, idxA, idxB)));
   };
 
+  // For OFF intervals [fallingEdge -> nextRisingEdge], split strictly inside the longest quiet Vbus blocking plateau
+  // (Vds >= 0.72 * Vbus) so asymmetric dead-times or high duty cycles NEVER slice through dead-time freewheeling
+  // or Vds commutation edges. Falls back to midpointIdx when no blocking plateau exists.
+  const offStateSplitIdx = (idxA: number, idxB: number): number => {
+    if (idxB <= idxA + 2) return midpointIdx(idxA, idxB);
+    const vHighThresh = 0.72 * vBusSteadyV;
+    let bestStart = -1;
+    let bestEnd = -1;
+    let bestDur = 0;
+    let runStart = -1;
+    for (let j = idxA; j <= idxB; j++) {
+      const isBlocking = Number.isFinite(vds[j]) && vds[j] >= vHighThresh;
+      if (isBlocking) {
+        if (runStart < 0) runStart = j;
+      } else if (runStart >= 0) {
+        const dur = time[j - 1] - time[runStart];
+        if (dur > bestDur) {
+          bestDur = dur;
+          bestStart = runStart;
+          bestEnd = j - 1;
+        }
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0) {
+      const dur = time[idxB] - time[runStart];
+      if (dur > bestDur) {
+        bestDur = dur;
+        bestStart = runStart;
+        bestEnd = idxB;
+      }
+    }
+    if (bestStart >= 0 && bestEnd > bestStart && bestDur > 1e-11) {
+      return midpointIdx(bestStart, bestEnd);
+    }
+    return midpointIdx(idxA, idxB);
+  };
+
   const events: SwitchingEventResult[] = [];
   let analysisStartT = time[0];
   let analysisEndT = time[len - 1];
@@ -435,7 +473,7 @@ export function analyzeMosWaveformLoss(
   if (useStrictWholeCycles) {
     const periods: number[] = [];
     for (const cyc of completeCycles) {
-      const onSearchStart = cyc.prevFIdx >= 0 ? midpointIdx(cyc.prevFIdx, cyc.rIdx) : 0;
+      const onSearchStart = cyc.prevFIdx >= 0 ? offStateSplitIdx(cyc.prevFIdx, cyc.rIdx) : 0;
       const onSearchEnd = midpointIdx(cyc.rIdx, cyc.fIdx);
       const onEv = evaluateSwitchingEvent({
         id: events.length,
@@ -459,7 +497,7 @@ export function analyzeMosWaveformLoss(
       events.push(onEv);
 
       const offSearchStart = onSearchEnd;
-      const offSearchEnd = midpointIdx(cyc.fIdx, cyc.nextRIdx);
+      const offSearchEnd = offStateSplitIdx(cyc.fIdx, cyc.nextRIdx);
       const offEv = evaluateSwitchingEvent({
         id: events.length,
         cycleIndex: cyc.cycleIndex,
@@ -489,7 +527,7 @@ export function analyzeMosWaveformLoss(
     // Evaluate closing boundary rising edge R_N solely to determine exact cycle-end timestamp
     const lastCyc = completeCycles[completeCycles.length - 1];
     const nextFallAfterEnd = fallingEdges.find((f) => f > lastCyc.nextRIdx) ?? -1;
-    const endSearchStart = midpointIdx(lastCyc.fIdx, lastCyc.nextRIdx);
+    const endSearchStart = offStateSplitIdx(lastCyc.fIdx, lastCyc.nextRIdx);
     const endSearchEnd = nextFallAfterEnd > lastCyc.nextRIdx ? midpointIdx(lastCyc.nextRIdx, nextFallAfterEnd) : len - 1;
     const closingAnchor = evaluateSwitchingEvent({
       id: -1,
@@ -663,8 +701,16 @@ export function analyzeMosWaveformLoss(
       const edge = allEdges[eIdx];
       const prevEdge = eIdx > 0 ? allEdges[eIdx - 1] : null;
       const nextEdge = eIdx + 1 < allEdges.length ? allEdges[eIdx + 1] : null;
-      const w0 = prevEdge ? midpointIdx(prevEdge.gateIdx, edge.gateIdx) : 0;
-      const w1 = nextEdge ? midpointIdx(edge.gateIdx, nextEdge.gateIdx) : len - 1;
+      const w0 = prevEdge
+        ? prevEdge.type === 'turn_off' && edge.type === 'turn_on'
+          ? offStateSplitIdx(prevEdge.gateIdx, edge.gateIdx)
+          : midpointIdx(prevEdge.gateIdx, edge.gateIdx)
+        : 0;
+      const w1 = nextEdge
+        ? edge.type === 'turn_off' && nextEdge.type === 'turn_on'
+          ? offStateSplitIdx(edge.gateIdx, nextEdge.gateIdx)
+          : midpointIdx(edge.gateIdx, nextEdge.gateIdx)
+        : len - 1;
       if (edge.type === 'turn_on' && eIdx > 0) cycleCounter++;
       const ev = evaluateSwitchingEvent({
         id: events.length,
