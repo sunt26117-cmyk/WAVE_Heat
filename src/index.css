@@ -1,0 +1,2431 @@
+@import "tailwindcss";
+@source not "../public";
+@source not "../dist";
+@source not "../waveform-viewer-pro.html";
+@source not "../src-tauri";
+@source not "../release-windows-portable";
+@source not "../dist-patch";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: 'IBM Plex Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans SC', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-chassis: var(--bg-chassis);
+  --color-panel: var(--bg-panel);
+  --color-elevated: var(--bg-elevated);
+  --color-well: var(--bg-well);
+  --color-hover: var(--bg-hover);
+  --color-stage: var(--canvas-stage);
+  --color-input: var(--bg-input);
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+  --color-line-control: var(--border-control);
+  --color-fg: var(--text-primary);
+  --color-fg-secondary: var(--text-secondary);
+  --color-fg-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+}
+
+/* ==================== Calibrated Multi-Theme Surface Hierarchy ==================== */
+/* Default: Modern Light-Gray Engineering Theme (60% alabaster/white, 30% cool slate, 10% cobalt-cyan) */
+:root,
+html[data-theme="daylight"] {
+  color-scheme: light;
+  --bg-chassis: #eef2f6;
+  --bg-panel: #f8fafc;
+  --bg-elevated: #ffffff;
+  --bg-well: #edf1f6;
+  --bg-hover: #e2e8f0;
+  --bg-input: #ffffff;
+  --bg-segment-active: #ffffff;
+  --border-subtle: #d8e0ea;
+  --border-strong: #b8c4d4;
+  --border-control: #8190a6;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #566579;
+  --accent: #0369a1;
+  --accent-hover: #075985;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(3, 105, 161, 0.10);
+  --canvas-stage: #ffffff;
+  --focus-ring: rgba(3, 105, 161, 0.42);
+  --ok: #047857;
+  --ok-soft: rgba(5, 150, 105, 0.10);
+  --ok-border: rgba(5, 150, 105, 0.34);
+  --warn: #7c4d0f;
+  --warn-soft: #fdf8eb;
+  --warn-border: #e5cfa0;
+  --scope-stale-bg: #c2540a;
+  --scope-stale-bg-hover: #a64406;
+  --scope-stale-border: #9a3d05;
+  --scope-stale-fg: #ffffff;
+  --scope-stale-shadow: 0 1px 3px rgba(194, 84, 10, 0.34);
+  --scope-invalid-bg: #dc2626;
+  --scope-invalid-bg-hover: #b91c1c;
+  --scope-invalid-border: #991b1b;
+  --scope-invalid-fg: #ffffff;
+  --scope-invalid-shadow: 0 1px 3px rgba(220, 38, 38, 0.32);
+  --danger: #be123c;
+  --danger-soft: rgba(225, 29, 72, 0.09);
+  --danger-border: rgba(225, 29, 72, 0.36);
+  --info: #0369a1;
+  --info-soft: rgba(3, 105, 161, 0.09);
+  --info-border: rgba(3, 105, 161, 0.34);
+  --swatch-power: #c25e0a;
+  --swatch-vgs: #a16207;
+  --shadow-modal: 0 20px 50px rgba(15, 23, 42, 0.16);
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --control-h: 28px;
+  --fs-label: 11px;
+  --fs-small: 10px;
+  --z-dropdown: 50;
+  --z-modal: 60;
+  --z-floating: 75;
+  --z-toast: 90;
+}
+
+html[data-theme="obsidian"] {
+  color-scheme: dark;
+  --bg-chassis: #0d1117;
+  --bg-panel: #141922;
+  --bg-elevated: #1c2432;
+  --bg-well: #0a0d12;
+  --bg-hover: #253042;
+  --bg-input: #0e131b;
+  --bg-segment-active: #263244;
+  --border-subtle: #2b3748;
+  --border-strong: #39485e;
+  --border-control: #5d6c82;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #8b9ab0;
+  --accent: #06b6d4;
+  --accent-hover: #22d3ee;
+  --accent-fg: #041318;
+  --accent-soft: rgba(6, 182, 212, 0.14);
+  --canvas-stage: #090c11;
+  --focus-ring: rgba(34, 211, 238, 0.45);
+  --ok: #34d399;
+  --ok-soft: rgba(16, 185, 129, 0.12);
+  --ok-border: rgba(16, 185, 129, 0.40);
+  --warn: #f0c36d;
+  --warn-soft: rgba(245, 158, 11, 0.11);
+  --warn-border: rgba(245, 158, 11, 0.34);
+  --scope-stale-bg: #f59e0b;
+  --scope-stale-bg-hover: #fbbf24;
+  --scope-stale-border: #fcd34d;
+  --scope-stale-fg: #140b02;
+  --scope-stale-shadow: 0 0 0 1px rgba(245, 158, 11, 0.32), 0 1px 5px rgba(245, 158, 11, 0.28);
+  --scope-invalid-bg: #e11d48;
+  --scope-invalid-bg-hover: #f43f5e;
+  --scope-invalid-border: #fb7185;
+  --scope-invalid-fg: #ffffff;
+  --scope-invalid-shadow: 0 0 0 1px rgba(244, 63, 94, 0.32), 0 1px 5px rgba(225, 29, 72, 0.28);
+  --danger: #fda4af;
+  --danger-soft: rgba(244, 63, 94, 0.13);
+  --danger-border: rgba(244, 63, 94, 0.44);
+  --info: #67e8f9;
+  --info-soft: rgba(6, 182, 212, 0.13);
+  --info-border: rgba(6, 182, 212, 0.44);
+  --swatch-power: #fb923c;
+  --swatch-vgs: #facc15;
+  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.56);
+}
+
+html[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg-chassis: #0b1220;
+  --bg-panel: #111b2e;
+  --bg-elevated: #1b2944;
+  --bg-well: #080e1a;
+  --bg-hover: #26385c;
+  --bg-input: #0d1628;
+  --bg-segment-active: #243556;
+  --border-subtle: #2c4065;
+  --border-strong: #415780;
+  --border-control: #62779c;
+  --text-primary: #f8fafc;
+  --text-secondary: #e2e8f0;
+  --text-muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-fg: #041423;
+  --accent-soft: rgba(56, 189, 248, 0.16);
+  --canvas-stage: #070c17;
+  --focus-ring: rgba(56, 189, 248, 0.5);
+  --ok: #34d399;
+  --ok-soft: rgba(16, 185, 129, 0.13);
+  --ok-border: rgba(16, 185, 129, 0.42);
+  --warn: #f5ce7d;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.38);
+  --scope-stale-bg: #fbbf24;
+  --scope-stale-bg-hover: #fcd34d;
+  --scope-stale-border: #fde68a;
+  --scope-stale-fg: #0c1220;
+  --scope-stale-shadow: 0 0 0 1px rgba(251, 191, 36, 0.34), 0 1px 6px rgba(251, 191, 36, 0.30);
+  --scope-invalid-bg: #e11d48;
+  --scope-invalid-bg-hover: #f43f5e;
+  --scope-invalid-border: #fda4af;
+  --scope-invalid-fg: #ffffff;
+  --scope-invalid-shadow: 0 0 0 1px rgba(244, 63, 94, 0.34), 0 1px 6px rgba(225, 29, 72, 0.30);
+  --danger: #fda4af;
+  --danger-soft: rgba(244, 63, 94, 0.14);
+  --danger-border: rgba(244, 63, 94, 0.46);
+  --info: #7dd3fc;
+  --info-soft: rgba(56, 189, 248, 0.15);
+  --info-border: rgba(56, 189, 248, 0.46);
+  --swatch-power: #fb923c;
+  --swatch-vgs: #fde047;
+  --shadow-modal: 0 24px 60px rgba(0, 0, 0, 0.60);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg-chassis);
+    color: var(--text-primary);
+  }
+
+  .font-mono,
+  input[type='number'],
+  select {
+    font-variant-numeric: tabular-nums;
+  }
+
+  input[type='checkbox'],
+  input[type='radio'],
+  input[type='range'] {
+    accent-color: var(--accent);
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+}
+
+/* Workspace contextual visibility (preserves all DOM IDs & listeners) */
+body[data-workspace="focDyno"] .scope-only,
+body[data-workspace="mosSelector"] .scope-only,
+body[data-workspace="thermal"] .scope-only {
+  display: none !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Semantic Surface & Text Tokens */
+.surface-stage {
+  background-color: var(--canvas-stage);
+}
+
+.surface-chassis {
+  background-color: var(--bg-chassis);
+}
+
+.surface-panel {
+  background-color: var(--bg-panel);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+}
+
+.surface-well {
+  background-color: var(--bg-well);
+}
+
+.border-theme {
+  border-color: var(--border-subtle);
+}
+
+.border-theme-strong {
+  border-color: var(--border-strong);
+}
+
+.text-theme-primary {
+  color: var(--text-primary);
+}
+
+.text-theme-secondary {
+  color: var(--text-secondary);
+}
+
+.text-theme-muted {
+  color: var(--text-muted);
+}
+
+/* Unified Semantic Alert & Toast Tokens */
+.wvp-alert-info {
+  background-color: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.wvp-alert-ok {
+  background-color: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.wvp-alert-warn {
+  background-color: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.wvp-alert-danger {
+  background-color: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.wvp-text-info {
+  color: var(--info);
+}
+
+.wvp-text-ok {
+  color: var(--ok);
+}
+
+.wvp-text-warn {
+  color: var(--warn);
+}
+
+.wvp-text-danger {
+  color: var(--danger);
+}
+
+/* Standardized Precision Instrument Buttons, Controls & Segmented Switches */
+.wvp-btn {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-btn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.wvp-btn-primary {
+  background-color: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--accent-fg);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.wvp-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.wvp-btn-accent-soft {
+  background-color: var(--accent-soft);
+  border: 1px solid var(--info-border);
+  color: var(--accent);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-btn-accent-soft:hover:not(:disabled) {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* Neutral workbench launcher button: icon tinted only, never looks permanently selected */
+.wvp-btn-launcher {
+  background-color: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-btn-launcher svg {
+  color: var(--accent);
+}
+
+.wvp-btn-launcher:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.wvp-btn-danger-ghost {
+  color: var(--text-muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-btn-danger-ghost:hover:not(:disabled) {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+.wvp-seg-track {
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.wvp-seg-btn {
+  color: var(--text-muted);
+  border-radius: var(--radius-xs);
+  transition: background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.wvp-seg-btn:hover:not([aria-pressed="true"]) {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+/* Workspace Switcher (High-hierarchy primary module navigation vs secondary file tabs) */
+.wvp-ws-track {
+  border-color: var(--border-strong);
+  gap: 2px;
+}
+
+.wvp-seg-btn.wvp-ws-btn {
+  color: var(--text-secondary);
+  font-weight: 600;
+  letter-spacing: 0.015em;
+}
+
+.wvp-seg-btn.wvp-ws-btn:hover:not([aria-pressed="true"]) {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+.wvp-seg-btn.wvp-ws-btn[aria-pressed="true"] {
+  background-color: var(--bg-segment-active);
+  color: var(--text-primary);
+  font-weight: 700;
+  box-shadow: inset 0 -2.5px 0 0 var(--accent), 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+/* Primary Mode Segmented Control (Time/FFT/XY, Cursor Mode) */
+.wvp-seg-btn.wvp-seg-primary[aria-pressed="true"],
+.wvp-seg-accent {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+/* Secondary Option Segmented Control (Overlap/Separate, Render, Decimation, Merge/Separate) */
+.wvp-seg-btn.wvp-seg-secondary[aria-pressed="true"],
+.wvp-seg-active {
+  background-color: var(--bg-segment-active);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+/* Tool active state (Zoom Box / Point / Text / Area) */
+.wvp-tool-btn[aria-pressed="true"] {
+  background-color: var(--accent-soft);
+  border-color: var(--info-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 3-Tier Control Border System (WCAG 1.4.11 >= 3:1) & Composite Stepper */
+.wvp-field,
+aside input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+aside select,
+aside textarea,
+.modal-overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+.modal-overlay select,
+.modal-overlay textarea {
+  border-color: var(--border-control);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.wvp-field:hover:not(:disabled):not(:focus),
+aside input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):hover:not(:disabled):not(:focus),
+aside select:hover:not(:disabled):not(:focus),
+.modal-overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):hover:not(:disabled):not(:focus),
+.modal-overlay select:hover:not(:disabled):not(:focus) {
+  border-color: var(--text-muted);
+}
+
+.wvp-field:focus,
+aside input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):focus,
+aside select:focus,
+aside textarea:focus,
+.modal-overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):focus,
+.modal-overlay select:focus,
+.modal-overlay textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+  outline: none;
+}
+
+/* Composite Stepper (− val +): outer frame only, inner fields stay borderless */
+.wvp-stepper {
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-input);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.wvp-stepper:hover {
+  border-color: var(--text-muted);
+}
+
+.wvp-stepper:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.wvp-stepper input,
+.wvp-stepper select {
+  border-color: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+/* Crisp oscilloscope console scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-well);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* ==================== Right Panel Compact Co-Existence & Accordions ==================== */
+#rightControlPanel.is-compact-channel-only > section:not(#channelInspectorSection):not(#cursorInspectorSection) {
+  display: none !important;
+}
+
+#rightControlPanel.is-compact-channel-only {
+  width: 276px;
+  padding: 6px;
+  gap: 6px;
+}
+
+.wvp-accordion-header {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.wvp-accordion-chevron {
+  display: inline-block;
+  font-size: 10px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.wvp-accordion-section.is-collapsed .wvp-accordion-chevron {
+  transform: rotate(-90deg);
+}
+
+.wvp-accordion-section.is-collapsed .wvp-accordion-body {
+  display: none;
+}
+
+/* Compact Channel & Cursor Inspector Docked under Softkeys (<1366px when Drawer is Open) */
+#compactChannelDockSlot:empty {
+  display: none;
+}
+
+#compactChannelDockSlot {
+  max-height: 230px;
+  overflow-y: auto;
+  background-color: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
+}
+
+#compactChannelDockSlot #channelInspectorSection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-panel);
+}
+
+#compactChannelDockSlot #channelInspectorSection > * {
+  margin: 0 !important;
+  padding-top: 0 !important;
+  border-top: none !important;
+}
+
+#compactChannelDockSlot #vOffsetSliderWrap {
+  display: none;
+}
+
+#compactChannelDockSlot #channelInspectorSection,
+#compactChannelDockSlot #cursorInspectorSection {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  box-shadow: none;
+}
+
+#compactChannelDockSlot #cursorInspectorSection {
+  padding: 6px 10px;
+  border-bottom: none;
+  background-color: var(--bg-panel);
+}
+
+#compactChannelDockSlot #cursorInspectorSection .wvp-accordion-header {
+  flex: 0 0 auto;
+  width: auto;
+  gap: 6px;
+}
+
+#compactChannelDockSlot #cursorInspectorSection .wvp-accordion-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 10px;
+}
+
+#compactChannelDockSlot #cursorInspectorSection .wvp-accordion-body > * {
+  margin: 0 !important;
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+/* Canvas Context Menu & Y-Axis Gesture Hint */
+.wvp-context-menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 184px;
+  padding: 4px 0;
+  border-radius: 4px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.wvp-context-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 12px;
+  text-align: left;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.wvp-context-menu-item:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.wvp-context-menu-sep {
+  margin: 4px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.wvp-context-menu-item.hidden,
+.wvp-context-menu-sep.hidden {
+  display: none !important;
+}
+
+/* ==================== Floating & Wide Workbench Modals ==================== */
+.modal-overlay {
+  background-color: transparent;
+  backdrop-filter: none;
+  pointer-events: none;
+}
+
+.modal-overlay.modal-backdrop-dim {
+  background-color: rgba(15, 23, 42, 0.32);
+  backdrop-filter: none;
+  pointer-events: auto;
+}
+
+html.dark .modal-overlay.modal-backdrop-dim {
+  background-color: rgba(4, 7, 12, 0.54);
+}
+
+.modal-overlay > div {
+  pointer-events: auto;
+  background-color: var(--bg-elevated);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+}
+
+/* Centered wide workbench modals (Thermal, Compare, BLDC, Batch) */
+.modal-overlay.tool-wide-modal > div {
+  border-radius: var(--radius-lg);
+}
+
+/* Nested muted surface groups inside modals: surface tint without noisy 2nd-level outline */
+.wvp-modal-group {
+  background-color: var(--bg-well);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+}
+
+#bldcModal:not(.tool-dockable):not(.is-canvas-maximized) > div {
+  height: min(720px, 88dvh, calc(100dvh - 2rem));
+}
+
+#bldcModalBody {
+  scrollbar-gutter: stable;
+}
+
+/* Maximize wide workbench cleanly over canvas area while keeping top header visible */
+.modal-overlay.is-canvas-maximized {
+  top: 40px !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  padding: 6px !important;
+  align-items: stretch !important;
+  justify-content: stretch !important;
+}
+
+.modal-overlay.is-canvas-maximized > div {
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
+  transform: none !important;
+}
+
+.modal-drag-handle {
+  cursor: move;
+  user-select: none;
+}
+
+.modal-window-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-well);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.modal-window-action-btn:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+/* ==================== Side-by-Side Non-Overlapping Tool Drawer ==================== */
+.tool-drawer {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-elevated);
+  border-left: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+.tool-drawer.hidden {
+  display: none;
+}
+
+.tool-drawer-resize-handle {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 20;
+  transition: background-color 0.15s ease;
+}
+
+.tool-drawer-resize-handle:hover,
+.tool-drawer-resize-handle:active {
+  background-color: var(--accent);
+}
+
+.tool-drawer-header {
+  background-color: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.tool-drawer-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-well);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: all 0.12s ease;
+}
+
+.tool-drawer-tab:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tool-drawer-tab.is-active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.tool-drawer-tab.is-secondary {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.tool-drawer-tab-btn {
+  cursor: pointer;
+}
+
+.tool-drawer-tab-close {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.72;
+  padding: 0 2px;
+}
+
+.tool-drawer-tab-close:hover {
+  opacity: 1;
+}
+
+.tool-drawer-split-btn {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.tool-drawer-split-btn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.tool-drawer-split-btn:disabled {
+  opacity: 0.42;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.tool-drawer-split-btn.is-active {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+/* Docked tool panels inside #toolDrawerBody flow cleanly without overlay shadows or overlap */
+#toolDrawerBody .modal-overlay {
+  position: static !important;
+  inset: auto !important;
+  z-index: auto !important;
+  padding: 0 !important;
+  width: 100% !important;
+  display: block !important;
+  pointer-events: auto !important;
+  background-color: transparent !important;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+#toolDrawerBody .modal-overlay:only-child {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-bottom: none;
+}
+
+#toolDrawerBody .modal-overlay:only-child > div {
+  height: 100% !important;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#toolDrawerBody .modal-overlay[style*="display: none"] {
+  display: none !important;
+}
+
+#toolDrawerBody .modal-overlay:last-child {
+  border-bottom: none;
+}
+
+#toolDrawerBody .modal-overlay > div {
+  max-width: 100% !important;
+  width: 100% !important;
+  max-height: none !important;
+  box-shadow: none !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background-color: var(--bg-elevated) !important;
+  padding: 12px 14px !important;
+  transform: none !important;
+}
+
+/* Ensure Multi-Column Tool Grids Stay Compact When Explicitly Docked */
+#toolDrawerBody #compareModal .md\:grid-cols-12,
+#toolDrawerBody #batchModal .md\:grid-cols-6,
+#toolDrawerBody #anomalyModal .md\:grid-cols-5 {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+}
+
+#toolDrawerBody #measureModal .md\:grid-cols-2 {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+#toolDrawerBody #measureModal .md\:col-span-2 {
+  grid-column: span 1 / span 1 !important;
+}
+
+#toolDrawerBody #compareModal .md\:col-span-3,
+#toolDrawerBody #compareModal .md\:col-span-4,
+#toolDrawerBody #compareModal .md\:col-span-8,
+#toolDrawerBody #compareModal .md\:col-span-2 {
+  grid-column: span 2 / span 2 !important;
+}
+
+#toolDrawerBody #compareModal .max-h-\[210px\] {
+  max-height: 240px;
+}
+
+/* Click-toggled dropdown menus */
+.wvp-dropdown-menu {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+}
+
+html.dark .wvp-dropdown-menu {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+/* ==================== Dark & Midnight Theme Surface Mapping ==================== */
+html.dark,
+html.dark body {
+  background-color: var(--bg-chassis);
+  color: var(--text-primary);
+}
+
+html.dark .bg-\[\#12161c\],
+html.dark .bg-\[\#12161c\]\/95 {
+  background-color: var(--bg-panel);
+}
+
+html.dark .bg-\[\#0c0f13\],
+html.dark .bg-\[\#0e1217\],
+html.dark .bg-\[\#0c1118\],
+html.dark .bg-\[\#111821\],
+html.dark .bg-\[\#0b1016\],
+html.dark .bg-\[\#10151b\] {
+  background-color: var(--bg-well);
+}
+
+html.dark .bg-\[\#080b0f\],
+html.dark .bg-\[\#07090e\] {
+  background-color: var(--canvas-stage);
+}
+
+html.dark .bg-\[\#161b22\],
+html.dark .bg-\[\#121822\] {
+  background-color: var(--bg-elevated);
+}
+
+html.dark .border-\[\#222933\],
+html.dark .border-\[\#1b212a\],
+html.dark .border-\[\#1b222c\],
+html.dark .border-\[\#1e2631\],
+html.dark .border-\[\#1f2732\],
+html.dark .border-\[\#26313d\],
+html.dark .border-\[\#283340\],
+html.dark .border-\[\#2a3441\] {
+  border-color: var(--border-subtle);
+}
+
+html.dark .border-\[\#2c3543\],
+html.dark .border-\[\#2c3849\],
+html.dark .border-\[\#334155\],
+html.dark .border-\[\#46515f\] {
+  border-color: var(--border-strong);
+}
+
+/* ==================== Modern Light-Gray Engineering Theme Surface Mapping ==================== */
+html:not(.dark),
+html:not(.dark) body {
+  background-color: var(--bg-chassis);
+  color: var(--text-primary);
+}
+
+html:not(.dark) .bg-\[\#07090e\],
+html:not(.dark) .bg-\[\#0b1016\],
+html:not(.dark) .bg-\[\#0c0f13\],
+html:not(.dark) .bg-\[\#0c1118\],
+html:not(.dark) .bg-\[\#0d1117\],
+html:not(.dark) .bg-\[\#0e1217\],
+html:not(.dark) .bg-\[\#10151b\],
+html:not(.dark) .bg-\[\#111821\],
+html:not(.dark) .bg-slate-900,
+html:not(.dark) .bg-slate-950,
+html:not(.dark) .bg-slate-950\/60 {
+  background-color: var(--bg-well) !important;
+}
+
+html:not(.dark) .bg-\[\#080b0f\] {
+  background-color: var(--canvas-stage) !important;
+}
+
+html:not(.dark) .bg-\[\#12161c\],
+html:not(.dark) .bg-\[\#12161c\]\/95 {
+  background-color: var(--bg-panel) !important;
+}
+
+html:not(.dark) .bg-\[\#121822\],
+html:not(.dark) .bg-\[\#161b22\],
+html:not(.dark) .bg-\[\#161b22\]\/80,
+html:not(.dark) .bg-\[\#1a222d\],
+html:not(.dark) .bg-\[\#1a222d\]\/60,
+html:not(.dark) .bg-\[\#1f2732\],
+html:not(.dark) .bg-slate-800\/60 {
+  background-color: var(--bg-elevated) !important;
+}
+
+html:not(.dark) .bg-slate-700,
+html:not(.dark) .bg-slate-800 {
+  background-color: #e2e8f0 !important;
+  border: 1px solid var(--border-strong);
+}
+
+html:not(.dark) .hover\:bg-slate-600:hover,
+html:not(.dark) .hover\:bg-slate-800\/60:hover,
+html:not(.dark) .hover\:bg-\[\#1e2530\]:hover,
+html:not(.dark) .hover\:bg-\[\#243040\]:hover,
+html:not(.dark) .hover\:bg-\[\#1a222d\]:hover,
+html:not(.dark) .hover\:bg-\[\#1a222d\]\/60:hover,
+html:not(.dark) .hover\:bg-\[\#161b22\]\/80:hover,
+html:not(.dark) .hover\:bg-\[\#161b22\]:hover,
+html:not(.dark) .hover\:bg-\[\#1b2433\]:hover {
+  background-color: var(--bg-hover) !important;
+}
+
+html:not(.dark) .bg-\[\#222933\] {
+  background-color: #ffffff !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+html:not(.dark) .bg-\[\#132229\],
+html:not(.dark) .bg-\[\#162229\],
+html:not(.dark) .bg-\[\#17212a\],
+html:not(.dark) .bg-cyan-600\/25,
+html:not(.dark) .bg-cyan-600\/30,
+html:not(.dark) .bg-cyan-900,
+html:not(.dark) .bg-cyan-950,
+html:not(.dark) .bg-cyan-950\/15,
+html:not(.dark) .bg-cyan-950\/35,
+html:not(.dark) .bg-cyan-950\/40,
+html:not(.dark) .bg-cyan-950\/50,
+html:not(.dark) .bg-cyan-950\/60,
+html:not(.dark) .bg-cyan-950\/70,
+html:not(.dark) .bg-sky-950\/50 {
+  background-color: rgba(2, 132, 199, 0.11) !important;
+}
+
+html:not(.dark) .hover\:bg-\[\#19303a\]:hover,
+html:not(.dark) .hover\:bg-\[\#1d303a\]:hover,
+html:not(.dark) .hover\:bg-\[\#1e303a\]:hover,
+html:not(.dark) .hover\:bg-\[\#20303e\]:hover,
+html:not(.dark) .hover\:bg-cyan-900\/70:hover,
+html:not(.dark) .hover\:bg-sky-950\/50:hover {
+  background-color: rgba(2, 132, 199, 0.2) !important;
+}
+
+html:not(.dark) .bg-amber-800,
+html:not(.dark) .bg-amber-800\/70,
+html:not(.dark) .bg-amber-900\/60,
+html:not(.dark) .bg-amber-900\/70,
+html:not(.dark) .bg-amber-900\/80,
+html:not(.dark) .bg-amber-950,
+html:not(.dark) .bg-amber-950\/15,
+html:not(.dark) .bg-amber-950\/20,
+html:not(.dark) .bg-amber-950\/25,
+html:not(.dark) .bg-amber-950\/30,
+html:not(.dark) .bg-amber-950\/35,
+html:not(.dark) .bg-amber-950\/40,
+html:not(.dark) .bg-amber-950\/45,
+html:not(.dark) .bg-amber-950\/50,
+html:not(.dark) .bg-amber-950\/60,
+html:not(.dark) .bg-amber-950\/70,
+html:not(.dark) .bg-amber-950\/75,
+html:not(.dark) .bg-amber-950\/80 {
+  background-color: var(--warn-soft) !important;
+}
+
+html:not(.dark) .border-amber-500\/50,
+html:not(.dark) .border-amber-500\/60,
+html:not(.dark) .border-amber-500\/70,
+html:not(.dark) .border-amber-600\/50,
+html:not(.dark) .border-amber-600\/60,
+html:not(.dark) .border-amber-700\/40 {
+  border-color: var(--warn-border) !important;
+}
+
+html:not(.dark) .hover\:bg-amber-700:hover,
+html:not(.dark) .hover\:bg-amber-800\/70:hover,
+html:not(.dark) .hover\:bg-amber-900\/60:hover,
+html:not(.dark) .hover\:bg-amber-950\/30:hover,
+html:not(.dark) .hover\:bg-amber-950\/40:hover,
+html:not(.dark) .hover\:bg-amber-950\/50:hover,
+html:not(.dark) .hover\:bg-amber-950\/60:hover {
+  background-color: rgba(217, 119, 6, 0.14) !important;
+}
+
+html:not(.dark) .bg-\[\#17251e\],
+html:not(.dark) .bg-emerald-900,
+html:not(.dark) .bg-emerald-950,
+html:not(.dark) .bg-emerald-950\/20,
+html:not(.dark) .bg-emerald-950\/30,
+html:not(.dark) .bg-emerald-950\/35,
+html:not(.dark) .bg-emerald-950\/50,
+html:not(.dark) .bg-emerald-950\/60,
+html:not(.dark) .bg-emerald-950\/70,
+html:not(.dark) .bg-emerald-950\/80 {
+  background-color: rgba(5, 150, 105, 0.11) !important;
+}
+
+html:not(.dark) .hover\:bg-\[\#20382a\]:hover,
+html:not(.dark) .hover\:bg-emerald-900\/70:hover {
+  background-color: rgba(5, 150, 105, 0.2) !important;
+}
+
+html:not(.dark) .bg-\[\#1d1729\],
+html:not(.dark) .bg-purple-950,
+html:not(.dark) .bg-purple-950\/60,
+html:not(.dark) .bg-indigo-950\/60,
+html:not(.dark) .bg-indigo-950\/70 {
+  background-color: rgba(79, 70, 229, 0.10) !important;
+}
+
+html:not(.dark) .hover\:bg-\[\#2b2040\]:hover,
+html:not(.dark) .hover\:bg-indigo-900\/70:hover {
+  background-color: rgba(79, 70, 229, 0.18) !important;
+}
+
+html:not(.dark) .border-indigo-400\/60,
+html:not(.dark) .border-indigo-400\/70,
+html:not(.dark) .border-indigo-500\/40 {
+  border-color: rgba(79, 70, 229, 0.36) !important;
+}
+
+html:not(.dark) .bg-orange-950,
+html:not(.dark) .bg-orange-950\/50,
+html:not(.dark) .bg-orange-950\/70,
+html:not(.dark) .bg-orange-600\/20 {
+  background-color: rgba(234, 88, 12, 0.12) !important;
+}
+
+html:not(.dark) .bg-rose-900,
+html:not(.dark) .bg-rose-950,
+html:not(.dark) .bg-rose-950\/20,
+html:not(.dark) .bg-rose-950\/25,
+html:not(.dark) .bg-rose-950\/30,
+html:not(.dark) .bg-rose-950\/35,
+html:not(.dark) .bg-rose-950\/50,
+html:not(.dark) .bg-rose-950\/60,
+html:not(.dark) .bg-rose-950\/70,
+html:not(.dark) .bg-rose-950\/80,
+html:not(.dark) .bg-rose-950\/90,
+html:not(.dark) .bg-red-900,
+html:not(.dark) .bg-red-950,
+html:not(.dark) .bg-red-950\/30,
+html:not(.dark) .bg-red-950\/50,
+html:not(.dark) .bg-red-950\/55,
+html:not(.dark) .bg-red-950\/60,
+html:not(.dark) .bg-red-950\/70,
+html:not(.dark) .bg-red-950\/75,
+html:not(.dark) .bg-red-950\/80 {
+  background-color: rgba(220, 38, 38, 0.1) !important;
+}
+
+html:not(.dark) .hover\:bg-rose-900\/70:hover,
+html:not(.dark) .hover\:bg-rose-950\/70:hover,
+html:not(.dark) .hover\:bg-red-900\/60:hover,
+html:not(.dark) .hover\:bg-red-950\/50:hover,
+html:not(.dark) .hover\:bg-red-950\/60:hover {
+  background-color: rgba(220, 38, 38, 0.18) !important;
+}
+
+/* Keep full-screen file drop overlay dark translucent with crisp white text */
+html:not(.dark) #drag-overlay {
+  background-color: rgba(8, 51, 68, 0.88) !important;
+}
+
+html:not(.dark) #drag-overlay .text-white {
+  color: #ffffff !important;
+}
+
+html:not(.dark) #drag-overlay .text-cyan-300 {
+  color: #67e8f9 !important;
+}
+
+html:not(.dark) .border-\[\#1b2028\],
+html:not(.dark) .border-\[\#1b212a\],
+html:not(.dark) .border-\[\#1b222c\],
+html:not(.dark) .border-\[\#1d232d\],
+html:not(.dark) .border-\[\#1e2631\],
+html:not(.dark) .border-\[\#1f2631\],
+html:not(.dark) .border-\[\#1f2732\],
+html:not(.dark) .border-\[\#222933\],
+html:not(.dark) .border-\[\#26313d\],
+html:not(.dark) .border-\[\#283340\],
+html:not(.dark) .border-\[\#2a3441\] {
+  border-color: var(--border-subtle) !important;
+}
+
+html:not(.dark) .border-\[\#2c3543\],
+html:not(.dark) .border-\[\#2c3849\],
+html:not(.dark) .border-\[\#334155\],
+html:not(.dark) .border-\[\#46515f\] {
+  border-color: var(--border-strong) !important;
+}
+
+/* Override legacy subtle borders on interactive controls so WCAG 1.4.11 >= 3:1 holds in all themes */
+html:not(.dark) aside input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+html:not(.dark) aside select,
+html:not(.dark) aside textarea,
+html:not(.dark) .modal-overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+html:not(.dark) .modal-overlay select,
+html:not(.dark) .modal-overlay textarea {
+  border-color: var(--border-control) !important;
+}
+
+html:not(.dark) aside input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):focus,
+html:not(.dark) aside select:focus,
+html:not(.dark) aside textarea:focus,
+html:not(.dark) .modal-overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):focus,
+html:not(.dark) .modal-overlay select:focus,
+html:not(.dark) .modal-overlay textarea:focus {
+  border-color: var(--accent) !important;
+}
+
+html:not(.dark) .wvp-stepper input,
+html:not(.dark) .wvp-stepper select {
+  border-color: transparent !important;
+}
+
+html:not(.dark) .text-white,
+html:not(.dark) .text-slate-50,
+html:not(.dark) .text-slate-100,
+html:not(.dark) .text-slate-200 {
+  color: #0f172a !important;
+}
+
+html:not(.dark) .hover\:text-white:hover,
+html:not(.dark) .hover\:text-slate-200:hover {
+  color: #0f172a !important;
+}
+
+html:not(.dark) .text-slate-300 {
+  color: #334155 !important;
+}
+
+html:not(.dark) .text-slate-400,
+html:not(.dark) .text-slate-500,
+html:not(.dark) .text-slate-600 {
+  color: var(--text-muted) !important;
+}
+
+html:not(.dark) .text-cyan-100,
+html:not(.dark) .text-cyan-200,
+html:not(.dark) .text-cyan-300,
+html:not(.dark) .text-cyan-400,
+html:not(.dark) .text-sky-200,
+html:not(.dark) .text-sky-300,
+html:not(.dark) .text-sky-400 {
+  color: #0369a1 !important;
+}
+
+html:not(.dark) .text-amber-50,
+html:not(.dark) .text-amber-100,
+html:not(.dark) .text-amber-100\/80,
+html:not(.dark) .text-amber-200,
+html:not(.dark) .text-amber-200\/80,
+html:not(.dark) .text-amber-200\/90,
+html:not(.dark) .text-amber-300,
+html:not(.dark) .text-amber-300\/80,
+html:not(.dark) .text-amber-400,
+html:not(.dark) .text-amber-400\/90,
+html:not(.dark) .text-amber-500 {
+  color: var(--warn) !important;
+}
+
+html:not(.dark) .text-emerald-100,
+html:not(.dark) .text-emerald-200,
+html:not(.dark) .text-emerald-300,
+html:not(.dark) .text-emerald-400 {
+  color: #047857 !important;
+}
+
+html:not(.dark) .text-purple-200,
+html:not(.dark) .text-purple-300,
+html:not(.dark) .text-indigo-200,
+html:not(.dark) .text-indigo-300,
+html:not(.dark) .text-violet-400 {
+  color: #4f46e5 !important;
+}
+
+html:not(.dark) .text-pink-200,
+html:not(.dark) .text-pink-300,
+html:not(.dark) .text-pink-400,
+html:not(.dark) .text-rose-200,
+html:not(.dark) .text-rose-300,
+html:not(.dark) .text-rose-400,
+html:not(.dark) .text-red-200,
+html:not(.dark) .text-red-300,
+html:not(.dark) .text-red-400 {
+  color: #be123c !important;
+}
+
+html:not(.dark) .hover\:text-red-300:hover,
+html:not(.dark) .hover\:text-rose-200:hover {
+  color: #9f1239 !important;
+}
+
+html:not(.dark) .text-orange-200,
+html:not(.dark) .text-orange-300,
+html:not(.dark) .text-orange-400 {
+  color: #c2410c !important;
+}
+
+/* Primary filled action buttons retain crisp white text on light theme */
+html:not(.dark) .bg-cyan-600,
+html:not(.dark) .bg-sky-600,
+html:not(.dark) .bg-emerald-500,
+html:not(.dark) .bg-emerald-600,
+html:not(.dark) .bg-emerald-700,
+html:not(.dark) .bg-orange-600,
+html:not(.dark) .bg-purple-600,
+html:not(.dark) .bg-amber-500,
+html:not(.dark) .bg-amber-600 {
+  color: #ffffff !important;
+}
+
+html:not(.dark) .bg-cyan-600 {
+  background-color: var(--accent) !important;
+}
+
+html:not(.dark) .hover\:bg-cyan-500:hover {
+  background-color: var(--accent-hover) !important;
+}
+
+html:not(.dark) #timeModeBtn.bg-cyan-600,
+html:not(.dark) #freqModeBtn.bg-cyan-600,
+html:not(.dark) #xyModeBtn.bg-cyan-600,
+html:not(.dark) #wsScopeBtn.bg-cyan-600,
+html:not(.dark) #wsFocDynoBtn.bg-cyan-600 {
+  color: #ffffff !important;
+}
+
+html:not(.dark) input,
+html:not(.dark) select,
+html:not(.dark) textarea {
+  color: #0f172a;
+}
+
+/* Measurement cards & elevated inputs on light theme pop crisply off subtle gray bar */
+html:not(.dark) #measurementStripBar {
+  background-color: var(--bg-chassis) !important;
+}
+
+html:not(.dark) #measurementCardsContainer > div {
+  background-color: var(--bg-elevated) !important;
+  border-color: var(--border-subtle) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+html:not(.dark) #channelSoftkeysBar > div {
+  background-color: var(--bg-elevated) !important;
+}
+
+html:not(.dark) body > header {
+  background-color: var(--bg-panel) !important;
+}
+
+html:not(.dark) body > footer {
+  background-color: var(--bg-panel) !important;
+}
+
+/* ==================== FOC DynoLab Multi-Theme Surface & Control Tokens ==================== */
+.dyno-chassis {
+  background-color: var(--bg-chassis);
+  color: var(--text-primary);
+}
+
+.dyno-panel {
+  background-color: var(--bg-panel);
+  border-color: var(--border-subtle);
+}
+
+.dyno-card {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.dyno-well {
+  background-color: var(--bg-well);
+  border-color: var(--border-subtle);
+}
+
+.dyno-border {
+  border-color: var(--border-subtle);
+}
+
+.dyno-divide > :not(:first-child),
+.dyno-divide > :not(:last-child) {
+  border-color: var(--border-subtle);
+}
+
+.dyno-text-primary {
+  color: var(--text-primary);
+}
+
+.dyno-text-secondary {
+  color: var(--text-secondary);
+}
+
+.dyno-text-muted {
+  color: var(--text-muted);
+}
+
+.dyno-accent-text {
+  color: var(--accent);
+}
+
+.hover\:dyno-text-primary:hover {
+  color: var(--text-primary);
+}
+
+.hover\:dyno-accent-text:hover {
+  color: var(--accent);
+}
+
+.wvp-input-clamped {
+  border-color: var(--warn) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 35%, transparent);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.dyno-input {
+  background-color: var(--bg-input);
+  border-color: var(--border-control);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+}
+
+.dyno-input:hover:not(:disabled):not(:focus) {
+  border-color: var(--text-muted);
+}
+
+.dyno-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+  outline: none;
+}
+
+.dyno-btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.dyno-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.dyno-btn-ghost {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.dyno-btn-ghost:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
+.dyno-seg-active {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.dyno-tab-active {
+  border-color: var(--accent);
+  color: var(--info);
+}
+
+.dyno-highlight-row {
+  background-color: var(--accent-soft);
+}
+
+/* Semantic Status Callout Helpers (Non-Hue-Only paired with icons/text) */
+.dyno-alert-info {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.dyno-alert-warn {
+  background-color: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.dyno-alert-danger {
+  background-color: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.dyno-alert-ok {
+  background-color: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+/* ==================== MOS Thermal Workbench Layout, Underline Sub-Tabs & Handoff UX ==================== */
+.wvp-thermal-tab {
+  color: var(--text-muted);
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.wvp-thermal-tab:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+.wvp-thermal-tab[aria-selected="true"] {
+  background-color: transparent !important;
+  color: var(--text-primary) !important;
+  border-color: transparent;
+  border-bottom-color: var(--accent) !important;
+  font-weight: 600;
+}
+
+.wvp-foc-mode-tab {
+  color: var(--text-muted);
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.wvp-foc-mode-tab:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+.wvp-foc-mode-tab[aria-selected="true"] {
+  background-color: transparent !important;
+  color: var(--text-primary) !important;
+  border-color: transparent;
+  border-bottom-color: var(--accent) !important;
+  font-weight: 600;
+}
+
+.thermal-workbench-split {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.thermal-left-col,
+.thermal-right-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+@media (min-width: 1100px) {
+  #thermalModal:not(.tool-dockable) #thermBodyWrap {
+    overflow: hidden;
+  }
+
+  #thermalModal:not(.tool-dockable) .thermal-workbench-split {
+    display: grid;
+    grid-template-columns: 396px minmax(0, 1fr);
+    gap: 14px;
+    align-items: stretch;
+    height: 100%;
+    min-height: 0;
+  }
+
+  #thermalModal:not(.tool-dockable) .thermal-left-col,
+  #thermalModal:not(.tool-dockable) .thermal-right-col {
+    height: 100%;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    padding-right: 4px;
+    padding-bottom: 12px;
+  }
+
+  #thermalModal:not(.tool-dockable) #thermalPanelMultiSource {
+    height: 100%;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    padding-right: 6px;
+    padding-bottom: 20px;
+  }
+}
+
+/* Sticky KPI strip in docked / narrow single-column mode */
+@media (max-width: 1099px) {
+  .thermal-kpi-sticky {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    background-color: var(--bg-panel);
+    padding-top: 2px;
+    padding-bottom: 6px;
+  }
+}
+
+#toolDrawerBody #thermalModal .thermal-kpi-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  background-color: var(--bg-panel);
+  padding-top: 2px;
+  padding-bottom: 6px;
+}
+
+@keyframes wvpHandoffFlash {
+  0% {
+    box-shadow: 0 0 0 2px var(--accent);
+    border-color: var(--accent);
+    background-color: var(--accent-soft);
+  }
+  70% {
+    box-shadow: 0 0 0 1px var(--accent);
+    border-color: var(--accent);
+    background-color: var(--accent-soft);
+  }
+  100% {
+    box-shadow: none;
+  }
+}
+
+.wvp-handoff-highlight {
+  animation: wvpHandoffFlash 2.2s ease-out 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wvp-handoff-highlight {
+    animation: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* Floating cursor-pick minimize state for MOS Thermal Workbench */
+#thermalModal.wvp-thermal-minimized {
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  pointer-events: none !important;
+  align-items: flex-start !important;
+  padding-top: 10px !important;
+}
+
+#thermalModal.wvp-thermal-minimized > #thermalModalDialog {
+  display: none !important;
+}
+
+/* ==================== Far-Right Panel Edge Toggle Rail ==================== */
+.wvp-right-panel-edge-toggle {
+  width: 18px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--bg-panel);
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+  padding: 0;
+}
+
+.wvp-right-panel-edge-toggle:hover,
+.wvp-right-panel-edge-toggle:focus-visible {
+  background-color: var(--bg-hover);
+  color: var(--accent);
+  outline: none;
+}
+
+.wvp-right-panel-edge-toggle .wvp-edge-toggle-chevron {
+  transition: transform 0.16s ease;
+}
+
+.wvp-right-panel-edge-toggle.is-collapsed .wvp-edge-toggle-chevron {
+  transform: rotate(180deg);
+}
+
+/* Context menu danger action */
+.wvp-context-menu-item.wvp-ctx-danger {
+  color: var(--danger);
+}
+.wvp-context-menu-item.wvp-ctx-danger:hover {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* ==================== Global Delayed Tooltip (~900ms) ==================== */
+.wvp-delayed-tooltip {
+  position: fixed;
+  z-index: 260;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 5px 8px;
+  border-radius: 4px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+.wvp-delayed-tooltip.hidden {
+  display: none !important;
+}
+
+.wvp-delayed-tooltip-kbd {
+  display: inline-block;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-well);
+  color: var(--accent);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+/* ==================== Channel Quick Measurement Popover ==================== */
+.wvp-quick-meas-btn {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-quick-meas-btn:hover:not(:disabled) {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wvp-quick-meas-btn.is-selected:not(:disabled) {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wvp-quick-meas-popover {
+  position: fixed;
+  z-index: 255;
+  width: 288px;
+  max-width: calc(100vw - 16px);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  border-radius: 6px;
+  box-shadow: var(--shadow-modal);
+  padding: 10px 11px;
+  font-size: 11px;
+}
+
+.wvp-quick-meas-option {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 5px 8px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-quick-meas-option:hover {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.wvp-quick-meas-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.wvp-quick-meas-option.is-selected {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* Import mapping compact Name / Unit inputs */
+.wvp-import-col-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.wvp-import-col-meta input {
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 3px;
+  padding: 2px 5px;
+  font-size: 10px;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.wvp-import-col-meta input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ==================== Unified Scope Parameter Binding & Drift Warning ==================== */
+.wvp-scope-field-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+  width: 100%;
+}
+
+.wvp-scope-field-wrap > input,
+.wvp-scope-field-wrap > .wvp-scope-field-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.wvp-scope-field-wrap > .wvp-scope-source {
+  contain: inline-size;
+}
+
+.wvp-scope-field-wrap.wvp-scope-field-leading {
+  width: auto;
+  justify-content: flex-end;
+  align-items: stretch;
+}
+
+.wvp-scope-field-wrap.wvp-scope-field-leading > input,
+.wvp-scope-field-wrap.wvp-scope-field-leading > .wvp-scope-field-input {
+  order: 3;
+  flex: 0 0 auto;
+}
+
+.wvp-scope-field-wrap.wvp-scope-field-leading > [data-scope-picker-btn] {
+  order: 2;
+}
+
+.wvp-scope-field-wrap.wvp-scope-field-leading > [data-scope-sync-btn] {
+  order: 1;
+}
+
+.wvp-scope-field-wrap.wvp-scope-field-leading > .wvp-scope-source {
+  order: 4;
+  text-align: right;
+}
+
+.wvp-scope-source {
+  flex: 0 0 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.wvp-quick-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.wvp-quick-stat-grid button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.wvp-quick-stat-grid button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wvp-scope-select {
+  text-align: left;
+}
+
+.wvp-scope-picker-controls {
+  display: grid;
+  grid-template-columns: minmax(84px, .7fr) minmax(0, 1.3fr);
+  gap: 6px;
+}
+
+.wvp-scope-group-row {
+  display: grid;
+  grid-template-columns: minmax(62px, auto) minmax(0, 1.6fr) minmax(62px, .65fr) minmax(50px, 1fr);
+  align-items: center;
+  gap: 3px 6px;
+}
+
+.wvp-scope-row-note {
+  grid-column: 2 / -1;
+  min-width: 0;
+}
+
+.wvp-extra-stats {
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 10px;
+}
+
+.wvp-scope-input-stale {
+  border-color: var(--warn) !important;
+  background-color: color-mix(in srgb, var(--warn) 9%, var(--bg-well)) !important;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.wvp-scope-input-invalid {
+  border-color: var(--danger) !important;
+  background-color: color-mix(in srgb, var(--danger) 7%, var(--bg-well)) !important;
+}
+
+.wvp-scope-input-synced {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong)) !important;
+}
+
+.wvp-scope-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 5px;
+  min-width: 24px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-scope-icon-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.wvp-scope-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.wvp-scope-icon-btn.is-synced {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  color: var(--accent);
+}
+
+.wvp-scope-icon-btn.is-stale {
+  border-color: var(--scope-stale-border) !important;
+  background-color: var(--scope-stale-bg) !important;
+  color: var(--scope-stale-fg) !important;
+  box-shadow: var(--scope-stale-shadow);
+  font-weight: 700;
+}
+
+.wvp-scope-icon-btn.is-stale:hover:not(:disabled) {
+  background-color: var(--scope-stale-bg-hover) !important;
+  color: var(--scope-stale-fg) !important;
+  filter: brightness(1.03);
+}
+
+.wvp-scope-icon-btn.hidden,
+.wvp-scope-icon-btn[hidden] {
+  display: none !important;
+}
+
+#thermalModal .wvp-scope-field-wrap {
+  gap: 2px;
+}
+
+#thermalModal .wvp-scope-icon-btn {
+  min-width: 20px;
+  padding: 0 3px;
+}
+
+#thermalModal .wvp-scope-field-wrap > input[type="number"]::-webkit-inner-spin-button,
+#thermalModal .wvp-scope-field-wrap > input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+#thermalModal .wvp-scope-field-wrap > input[type="number"] {
+  -moz-appearance: textfield;
+  padding-left: 5px;
+  padding-right: 4px;
+}
+
+.wvp-scope-icon-btn.is-invalid {
+  border-color: var(--scope-invalid-border) !important;
+  background-color: var(--scope-invalid-bg) !important;
+  color: var(--scope-invalid-fg) !important;
+  box-shadow: var(--scope-invalid-shadow);
+  font-weight: 700;
+}
+
+.wvp-scope-icon-btn.is-invalid:hover:not(:disabled) {
+  background-color: var(--scope-invalid-bg-hover) !important;
+  color: var(--scope-invalid-fg) !important;
+}
+
+.wvp-scope-picker-popover {
+  position: fixed;
+  z-index: 280;
+  width: 348px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  border-radius: 5px;
+  box-shadow: var(--shadow-modal);
+  padding: 10px 11px;
+  font-size: 11px;
+}
+
+.wvp-scope-bulk-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-well);
+  flex-shrink: 0;
+}
+
+.wvp-scope-sync-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wvp-scope-sync-all-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+.wvp-scope-sync-all-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.wvp-scope-sync-all-btn.is-synced:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  color: var(--accent);
+}
+
+.wvp-scope-sync-all-btn.is-stale:not(:disabled) {
+  border-color: var(--scope-stale-border) !important;
+  background-color: var(--scope-stale-bg) !important;
+  color: var(--scope-stale-fg) !important;
+  box-shadow: var(--scope-stale-shadow);
+  font-weight: 700;
+}
+
+.wvp-scope-sync-all-btn.is-stale:hover:not(:disabled) {
+  background-color: var(--scope-stale-bg-hover) !important;
+  color: var(--scope-stale-fg) !important;
+}
+
+.wvp-scope-live-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.wvp-scope-live-toggle:hover {
+  color: var(--text-primary);
+}
+
+.wvp-scope-live-toggle.is-active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.wvp-scope-live-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  cursor: pointer;
+}
+
+/* ==================== Global Ctrl+K Command Palette ==================== */
+.wvp-cmd-palette-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 270;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: min(14vh, 110px);
+  padding-left: 16px;
+  padding-right: 16px;
+  background-color: rgba(15, 23, 42, 0.36);
+}
+
+html.dark .wvp-cmd-palette-overlay {
+  background-color: rgba(4, 7, 12, 0.62);
+}
+
+.wvp-cmd-palette-overlay.hidden {
+  display: none !important;
+}
+
+.wvp-cmd-palette-dialog {
+  width: 100%;
+  max-width: 560px;
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+}
+
+.wvp-cmd-palette-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  border-left: 2px solid transparent;
+  transition: background-color 0.08s ease, color 0.08s ease;
+}
+
+.wvp-cmd-palette-item:hover,
+.wvp-cmd-palette-item.is-active {
+  background-color: var(--accent-soft);
+  color: var(--text-primary);
+  border-left-color: var(--accent);
+}
+
+.wvp-cmd-palette-kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-well);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+/* ==================== UI Polish: Flattened Toolbar Chrome, Separated Cards & Channel Drag-Reorder ==================== */
+.wvp-tb-btn {
+  min-height: var(--control-h);
+  font-size: 12px;
+  line-height: 1.2;
+  background-color: transparent;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+}
+
+.wvp-tb-btn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+.wvp-tb-btn[aria-pressed="true"] {
+  background-color: var(--accent-soft);
+  border-color: var(--info-border);
+  color: var(--accent);
+}
+
+.wvp-tb-label {
+  display: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+@media (min-width: 1420px) {
+  .wvp-tb-label {
+    display: inline;
+  }
+}
+
+.wvp-sidebar-card {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+html.dark .wvp-sidebar-card {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+/* ==================== Stacked Non-Blocking Toast Notifications ==================== */
+.wvp-toast-stack {
+  position: fixed;
+  bottom: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 140;
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 6px;
+  max-width: min(92vw, 680px);
+  pointer-events: none;
+}
+
+.wvp-toast-stack:empty {
+  display: none;
+}
+
+.wvp-toast-item {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.22);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+html.dark .wvp-toast-item {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56);
+}
+
+.wvp-toast-item.wvp-alert-info {
+  background: linear-gradient(var(--info-soft), var(--info-soft)), var(--bg-elevated);
+}
+
+.wvp-toast-item.wvp-alert-ok {
+  background: linear-gradient(var(--ok-soft), var(--ok-soft)), var(--bg-elevated);
+}
+
+.wvp-toast-item.wvp-alert-warn {
+  background: linear-gradient(var(--warn-soft), var(--warn-soft)), var(--bg-elevated);
+}
+
+.wvp-toast-item.wvp-alert-danger {
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--bg-elevated);
+}
+
+.wvp-toast-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wvp-toast-action-btn {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid currentColor;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s ease;
+}
+
+.wvp-toast-action-btn:hover {
+  opacity: 0.8;
+}
+
+.wvp-toast-close-btn {
+  padding: 0 3px;
+  color: currentColor;
+  opacity: 0.72;
+  cursor: pointer;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.wvp-toast-close-btn:hover {
+  opacity: 1;
+}
+
+#cursorInspectorSection .wvp-accordion-header {
+  width: auto;
+}
+
+/* Channel softkey card drag-and-drop visual feedback */
+.wvp-ch-card-dragging {
+  opacity: 0.42 !important;
+}
+
+.wvp-ch-card-drop-before {
+  box-shadow: -3px 0 0 0 var(--accent) !important;
+}
+
+.wvp-ch-card-drop-after {
+  box-shadow: 3px 0 0 0 var(--accent) !important;
+}
+
+/* Cursor multi-channel amplitude readout table */
+.wvp-cursor-ch-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wvp-cursor-ch-table th {
+  font-weight: 500;
+  color: var(--text-muted);
+  text-align: right;
+  padding: 2px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wvp-cursor-ch-table th:first-child {
+  text-align: left;
+}
+
+.wvp-cursor-ch-table td {
+  padding: 2.5px 2px;
+  text-align: right;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.wvp-cursor-ch-table td:first-child {
+  text-align: left;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+
+
+
+

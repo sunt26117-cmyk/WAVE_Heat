@@ -1,0 +1,92 @@
+import {localDutyPct} from '../../shared/modulation';
+import type { EvalChannel, MosfetDevice, OperatingConfig } from './types';
+import { evaluateDevice } from './wccaEngine';
+import { simulate, type WaveInput } from './waveform/engine';
+
+export interface WaveOptions {
+  channel: EvalChannel;
+  model: 'L1' | 'L2';
+  cycles: number;
+  rateHz?: number;
+  angleDeg: number;
+  recovery: boolean;
+}
+
+export const defaultWaveOptions: WaveOptions = {
+  channel: 'typ', model: 'L1', cycles: 5, angleDeg: 90, recovery: false,
+};
+
+function localConfig(cfg: OperatingConfig, { angleDeg }: WaveOptions, lowDuty?: number): OperatingConfig {
+  const fixed = (d: number) => ({ ...cfg.dutyPct, min: d, typ: d, max: d, autoFromTol: false });
+  if (cfg.topology === 'THREE_PHASE_SVPWM') {
+    if (!(angleDeg >= 0 && angleDeg <= 180)) throw new Error('电角度须在正半周 0–180° 之间。');
+    const scale = angleDeg === 180 ? 0 : Math.SQRT2 * Math.sin(angleDeg * Math.PI / 180);
+    const i = cfg.iload;
+    return { ...cfg, topology: 'HALF_BRIDGE_SYNC', singleSwitchLoadType:'INDUCTIVE', bridgeSide: 'HIGH_SIDE',
+      dutyPct: fixed(cfg.dynoModulation ? localDutyPct(cfg.dynoModulation,angleDeg) : 50), iload: { ...i, min: scale*i.min, typ: scale*i.typ, max: scale*i.max } };
+  }
+  // LS corners reverse command duty. Pin the HS commutation reference to that exact point.
+  if (lowDuty !== undefined) return { ...cfg, bridgeSide: 'HIGH_SIDE', dutyPct: fixed(lowDuty) };
+  return cfg;
+}
+
+/** Only this adapter knows the host MOS schema. No browser state or file format involved. */
+export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+  const { channel, model } = options;
+  const lowSelected = cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
+  const original = lowSelected ? evaluateDevice(device, cfg) : undefined;
+  const low = original?.[channel];
+  if (lowSelected && (!low || original?.error || low.pwmTimingStatus === 'FAIL')) {
+    throw new Error(original?.error || low?.pwmTimingMessage || '低边工况无效。');
+  }
+  const local = localConfig(cfg, options, low?.dutyUsedPct);
+  const result = evaluateDevice(device, local);
+  const r = result[channel];
+  if (!r || result.error) throw new Error(result.error || '缺少器件参数。');
+  const { p, st } = result;
+  const { gd, chargeNc: q } = r;
+  if (gd.vgsTooLow || (gd.zeroDriveCurrent && r.hasPwmEdges)) throw new Error('无法越过米勒平台或驱动电流为零，无法计算有效波形。');
+  if (r.pwmTimingStatus === 'FAIL') throw new Error(r.pwmTimingMessage);
+  const bridge = local.topology === 'HALF_BRIDGE_SYNC';
+  const dc = local.topology === 'STATIC_SWITCH';
+  const duty = (r.hasPwmEdges ? r.dutyUsedPct : r.dutyEffPct) / 100;
+  if (!r.hasPwmEdges && duty > 0 && duty < 1) throw new Error('零频率下无法合成部分占空比，请设置 PWM 频率。');
+  const warnings: string[] = [];
+  if (r.hasPwmEdges && !q.over) warnings.push('剩余过驱电荷为零，米勒平台以上的栅压变化无法分辨。');
+  if (r.pwmTimingStatus === 'WARN') warnings.push(r.pwmTimingMessage);
+  if (r.missingAppliedParams.length) warnings.push(r.missingAppliedParams.join('、') + ' 缺失，WCCA 功耗可能低估。');
+  if (st?.applicable && r.hasPwmEdges && st.overall !== 'PASS') {
+    warnings.push(`跨通道最坏情况校核 · 时序 ${st.timingStatus}（裕量 ${st.tMarginNs.toFixed(1)} ns）· 米勒 ${st.millerStatus}。波形未模拟误导通电流。`);
+  }
+  const input: WaveInput = {
+    topology: bridge ? 'bridge' : dc ? 'static' : local.singleSwitchLoadType === 'RESISTIVE' ? 'resistive' : 'inductive',
+    frequencyHz: dc ? 0 : local.fswKhz * 1000, busV: r.vbus, currentA: r.iPerMosLoad,
+    rl: r.rl, rlShare: r.rlShare,
+    duty, deadNs: bridge ? r.tdeadUsedNs : 0, ron: r.rdsOhm, diodeV: r.vsdTj,
+    gate: {
+      drive: gd.vgsEff, threshold: gd.vthEff, plateau: gd.vplEff,
+      rOn: gd.rTotOn, rOff: gd.rTotOff,
+      sourceLimit: local.driveMode === 'CC' ? gd.iOnEff : undefined,
+      sinkLimit: gd.sinkLimitA,
+      qOnOver: q.onOver, qOffCurrent: q.offCurrent,
+      qPre: q.pre, qCurrent: q.current, qMiller: q.miller, qOver: q.over,
+      delayOnFloor: p.tdOn[channel] ?? 0, delayOffFloor: p.tdOff[channel] ?? 0,
+    },
+    reference: model === 'L1' ? {
+      delayOn: r.tDelayOnNs, riseI: r.tRiNs, fallV: r.tFvNs,
+      delayOff: r.tDelayOffNs, riseV: r.tRvNs, fallI: r.tFiNs,
+    } : undefined,
+  };
+  if (options.recovery && q.recovery > 0) {
+    const durationNs = p.trr[channel];
+    if (durationNs && durationNs > 0) input.recovery = { chargeNc: q.recovery, durationNs };
+    else warnings.push('没有有效的 trr，未合成反向恢复尖峰。');
+  }
+  const capture = simulate(input, input.frequencyHz ? options.cycles : 1, options.rateHz);
+  if (r.rl && r.hasPwmEdges) {
+    warnings.push('RL 采用理想 PWM 窗口。波形沿内电流连续变化，WCCA 按谷值和峰值估算，纹波大或边沿慢时积分可能偏离。');
+  }
+  return { input, capture, highReference: r, reference: low ?? r, warnings: [...warnings, ...capture.warnings] };
+}
+
+export type MosCapture = ReturnType<typeof captureMos>;

@@ -1,0 +1,112 @@
+name: Build Windows Portable EXE (No Admin)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Install npm dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+
+      - name: Run regression tests
+        run: npm test
+
+      - name: Run Rust compute engine unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Ensure Tauri Windows icons exist
+        run: node scripts/generate-tauri-icons.mjs
+
+      - name: Build single-file portable Windows executable (Tauri v2 --no-bundle)
+        shell: pwsh
+        run: |
+          npx --yes @tauri-apps/cli@^2 build --no-bundle
+
+      - name: Assemble portable ZIP package (zero admin rights)
+        shell: pwsh
+        run: |
+          npm run build:patch
+          $outDir = "release-windows-portable"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $srcExe = "src-tauri\target\release\wave-test-pro.exe"
+          if (-not (Test-Path $srcExe)) {
+            throw "Expected portable executable not found at $srcExe"
+          }
+          Copy-Item $srcExe "$outDir\WAVE-Test-Pro.exe" -Force
+          $hash = (Get-FileHash "$outDir\WAVE-Test-Pro.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  WAVE-Test-Pro.exe" | Set-Content -Path "$outDir\SHA256SUMS.txt" -Encoding UTF8
+          @"
+          WAVE-Test Pro — Windows 绿色免安装便携版
+          ========================================
+
+          1. 无需管理员权限，无需安装，直接双击 WAVE-Test-Pro.exe 即可运行。
+          2. 依赖系统内置 Microsoft Edge WebView2 运行时（Windows 10/11 默认已自带）。
+          3. 性能加速特性：
+             - WebGL2 GPU 硬件加速多通道波形渲染（ANGLE/DirectX 11/12）
+             - Rust 原生 memmap2 + rayon 多核并行解析超大 LTspice .raw（支持文件头秒级预览与按需提取）
+             - Rust 原生多核二进制 IPC（WAVEIPC1）加速 DPT/开关损耗、热阻 LASSO/NNLS 反演、Cauer ODE、360° FOC 堵转热扫描及温变 ROM 提取压缩
+             - 内联 Web Worker 后台多线程计算，不卡界面
+          4. 外置前端补丁免重编更新（零性能损耗）：
+             - 后续仅更新界面/业务功能时，无需重新下载或打包 EXE！
+             - 将新版 wave-patch.html（或 wave-patch/ 目录）放到 WAVE-Test-Pro.exe 同级目录，或在右上角「更多 → 前端补丁热更新」直接选择导入即可生效。
+             - 若补丁异常或内核不匹配会自动回退到内置版本；命令行加 --safe-mode 可强制以内置前端启动。
+          5. 杀软误报说明（未签名开源便携程序常见现象）：
+             - 如遇 Windows Defender / SmartScreen 提示，右键 EXE「属性」勾选底部「解除锁定」，并将本程序固定目录加入排除项即可。
+             - 可对照 SHA256SUMS.txt 核对文件完整性。
+          "@ | Set-Content -Path "$outDir\使用说明.txt" -Encoding UTF8
+
+          Compress-Archive -Path "$outDir\WAVE-Test-Pro.exe", "$outDir\SHA256SUMS.txt", "$outDir\使用说明.txt" `
+            -DestinationPath "$outDir\WAVE-Test-Pro-Windows-Portable-x64.zip" -Force
+
+      - name: Upload Windows Portable EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WAVE-Test-Pro-Windows-Portable-x64
+          path: |
+            release-windows-portable/WAVE-Test-Pro.exe
+            release-windows-portable/SHA256SUMS.txt
+            release-windows-portable/WAVE-Test-Pro-Windows-Portable-x64.zip
+          retention-days: 30
+
+      - name: Upload Fast Frontend Patch Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WAVE-Test-Pro-Frontend-Patch
+          path: |
+            dist-patch/wave-patch.html
+            dist-patch/wave-patch.manifest.json
+            dist-patch/wave-patch
+          retention-days: 30
+

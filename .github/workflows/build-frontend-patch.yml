@@ -1,0 +1,43 @@
+name: Build Fast Frontend Patch (No Rust Rebuild)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-frontend-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install npm dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Run regression tests
+        run: npm test
+
+      - name: Build verified external frontend patch
+        run: npm run build:patch
+
+      - name: Upload Frontend Patch Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WAVE-Test-Pro-Frontend-Patch
+          path: |
+            dist-patch/wave-patch.html
+            dist-patch/wave-patch.manifest.json
+            dist-patch/wave-patch
+          retention-days: 30

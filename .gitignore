@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+wvp-ui-review-pack.zip
+public/wvp-ui-review-pack.zip
+src-tauri/target/
+release-windows-portable/
+dist-patch/
+

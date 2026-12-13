@@ -1,0 +1,29 @@
+[package]
+name = "wave-test-pro"
+version = "1.0.0"
+description = "WAVE-Test Pro — High-Speed Oscilloscope, LTspice & Electro-Thermal Workbench (Portable Windows Edition)"
+authors = ["WAVE-Test Engineering"]
+edition = "2021"
+
+[lib]
+name = "wave_test_pro_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+rayon = "1.10"
+byteorder = "1.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
+
