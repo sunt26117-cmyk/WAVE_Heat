@@ -1063,3 +1063,54 @@ test('Brushed H bridge Push matches both WCCA heat totals while retaining signed
   assert.ok(Math.abs(lsLoss.pUnclassifiedW) < 0.01, `WCCA LS unclassified power should be near zero, got ${lsLoss.pUnclassifiedW}`);
   assert.ok(lsLoss.pTurnOnW > 0.05 && lsLoss.pTurnOffW > 0.05, 'WCCA LS Turn-On and Turn-Off must capture full dead-time + commutation loss');
 });
+
+test('HALF_BRIDGE_SYNC LOW_SIDE RL load aligns WCCA P_dead/P_cond with gate-ramp waveform integral (CCM & DCM)', () => {
+  const device = DEFAULT_DEVICES[0];
+  const base = {
+    ...DEFAULT_CONFIG,
+    ...AUTOMOTIVE_PRESETS.find((p) => p.config.topology === 'HALF_BRIDGE_SYNC')!.config,
+    bridgeSide: 'LOW_SIDE' as const,
+    singleSwitchLoadType: 'RL' as const,
+  };
+  for (const [label, patch] of [
+    ['CCM', { loadRMilliohm: 200, loadLUh: 100 }],
+    ['DCM', { loadRMilliohm: 500, loadLUh: 50 }],
+  ] as const) {
+    const cfg = { ...base, ...patch };
+    for (const ch of ['typ', 'max'] as const) {
+      const res = evaluateDevice(device, cfg)[ch]!;
+      const packet = buildWavePacket(device, cfg, {
+        ...defaultWaveOptions,
+        channel: ch,
+        cycles: 2,
+        overlay: false,
+        recovery: true,
+      });
+      const { tab } = convertWavePacketToScopeTab(packet);
+      const snap = computeUnifiedThermalSnapshot({
+        channels: Object.values(tab.channels),
+        globalMap: {
+          ...createEmptyGlobalChannelMap('half_bridge'),
+          vhgs: 'mos_vgs_hs',
+          vhds: 'mos_vds_hs',
+          ihds: 'mos_id_hs',
+          vlgs: 'mos_vgs_ls',
+          vlds: 'mos_vds_ls',
+          ilds: 'mos_id_ls',
+        },
+      });
+      assert.ok(snap.valid, `${label} [${ch}] snapshot should be valid`);
+      const lsLoss = snap.lowSide!.loss;
+      // WCCA total must match P_heat_LS within < 0.001 W (only tiny VR gate-loss rounding remains)
+      assert.ok(
+        Math.abs(res.pPwmTotal - lsLoss.pModelPlossTotalW!) < 0.001,
+        `${label} [${ch}] WCCA=${res.pPwmTotal} vs P_heat_LS=${lsLoss.pModelPlossTotalW}`,
+      );
+      // And port Vds*Id power must match closely (within 0.01 W from Irr port attribution)
+      assert.ok(
+        Math.abs(res.pPwmTotal - lsLoss.pTotalW) < 0.01,
+        `${label} [${ch}] WCCA=${res.pPwmTotal} vs port=${lsLoss.pTotalW}`,
+      );
+    }
+  }
+});

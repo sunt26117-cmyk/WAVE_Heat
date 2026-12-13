@@ -119,6 +119,69 @@ export function rlCurrent(cycle: RlCycle, t: number) {
   return Math.max(0,s.startA+(s.targetA-s.startA)*(-Math.expm1(-age/s.tau)));
 }
 
+/**
+ * Closed-form integral of scaled RL current i_mos(t) = scale * rlCurrent(cycle, t)
+ * over [startS, endS] within [0, cycle.periodS]. Optionally computes diode-clamped
+ * synchronous channel energy ∫ i_mos(t) * min(clampVsdV, i_mos(t) * clampRdsOhm) dt.
+ */
+export function integrateRlWindow(
+  cycle: RlCycle,
+  startS: number,
+  endS: number,
+  scale = 1,
+  clampRdsOhm?: number,
+  clampVsdV?: number,
+) {
+  let meanInt = 0;
+  let sqInt = 0;
+  let condEnergyJ = 0;
+  if (!(endS > startS) || !(scale > 0)) return { meanInt, sqInt, condEnergyJ };
+
+  const evalSub = (i0: number, targetA: number, tau: number, dur: number) => {
+    const z = dur / tau;
+    const k = -Math.expm1(-z);
+    const delta = targetA - i0;
+    const m = z < 0.001 ? z * (0.5 - z / 6 + z * z / 24 - z ** 3 / 120) : 1 - k / z;
+    const m2 = z < 0.001 ? z * z * (1 / 3 - z / 4 + 7 * z * z / 60 - z ** 3 / 24) : m - (k * k) / (2 * z);
+    const mean = (i0 + delta * m) * dur;
+    const sq = Math.max(0, (i0 * i0 + 2 * i0 * delta * m + delta * delta * m2) * dur);
+    return { mean, sq };
+  };
+
+  const hasClamp = clampRdsOhm !== undefined && clampRdsOhm > 0 && clampVsdV !== undefined && clampVsdV > 0;
+  const iClamp = hasClamp ? clampVsdV / (scale * clampRdsOhm) : Infinity;
+
+  for (const s of cycle.segments) {
+    const lo = Math.max(startS, s.startS);
+    const hi = Math.min(endS, s.startS + s.activeS);
+    if (hi <= lo) continue;
+    const dur = hi - lo;
+    const i0 = rlCurrent(cycle, lo);
+    const full = evalSub(i0, s.targetA, s.tau, dur);
+    meanInt += full.mean * scale;
+    sqInt += full.sq * scale * scale;
+
+    if (!hasClamp) continue;
+    const i1 = Math.max(0, i0 + (s.targetA - i0) * (-Math.expm1(-dur / s.tau)));
+    if (Math.max(i0, i1) <= iClamp) {
+      condEnergyJ += full.sq * scale * scale * clampRdsOhm;
+    } else if (Math.min(i0, i1) >= iClamp) {
+      condEnergyJ += full.mean * scale * clampVsdV;
+    } else {
+      const ratio = (s.targetA - i0) / (s.targetA - iClamp);
+      const tCross = ratio > 0 ? Math.max(0, Math.min(dur, s.tau * Math.log(ratio))) : dur / 2;
+      const a = evalSub(i0, s.targetA, s.tau, tCross);
+      const b = evalSub(iClamp, s.targetA, s.tau, dur - tCross);
+      if (i0 <= iClamp) {
+        condEnergyJ += a.sq * scale * scale * clampRdsOhm + b.mean * scale * clampVsdV;
+      } else {
+        condEnergyJ += a.mean * scale * clampVsdV + b.sq * scale * scale * clampRdsOhm;
+      }
+    }
+  }
+  return { meanInt, sqInt, condEnergyJ };
+}
+
 /** Existing P-I scans specify mean load current. Invert the monotone duty map. */
 export function dutyForCurrent(x: RlInput, target: number) {
   if (target<=0) return 0;

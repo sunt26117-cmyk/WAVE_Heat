@@ -1,4 +1,4 @@
-import { solveRl, dutyForCurrent, usesRl, type RlCycle, type RlInput } from './physics/steadyRl';
+import { solveRl, dutyForCurrent, integrateRlWindow, usesRl, type RlCycle, type RlInput } from './physics/steadyRl';
 import { gateRamp } from './physics/gateRamp';
 import type {
   AutomotiveDeratingCheck,
@@ -522,6 +522,7 @@ interface UnifiedTiming {
   topoFormula: string;
   topoSubst: string;
   commutation?: { conductionNs: number; diodeNs: number; dropV: number };
+  rlLowCommutation?: { diodeNs: number; diodeAvgA: number; condRmsA: number };
 }
 
 /**
@@ -1218,6 +1219,33 @@ function evaluateOperatingPoint(
       pSwCurrent = (vbus + vsdTj) * iPerMosLoad * (gd.riseWeight*tRiNs + gd.fallWeight*tFiNs) / T;
       pSw = pSwVoltage + pSwCurrent;
     }
+  } else if (cfg.topology === 'HALF_BRIDGE_SYNC' && rl && cfg.bridgeSide === 'LOW_SIDE' &&
+      timing.hasPwmEdges && pwmTimingStatus !== 'FAIL' && tOffBudgetNs <= tdeadNs + tDelayOnNs) {
+    // Series RL synchronous low-side: integrate RL current over the actual gate-ramp
+    // diode and channel windows instead of assuming ideal full 2*t_dead diode conduction.
+    const T = rl.periodS;
+    const deadS = tdeadNs * 1e-9;
+    const splitS = dutyCmd * T;
+    const tOffEffNs = tDelayOffNs + tRvNs + tFiNs * gd.fallWeight;
+    const tOnEffNs = tDelayOnNs + tRiNs * (1 - gd.riseWeight);
+    const gapNs = Math.max(0, tdeadNs + tOnEffNs - tOffEffNs);
+    const tOffEffS = tOffEffNs * 1e-9;
+    const tOnEffS = tOnEffNs * 1e-9;
+    const c1End = Math.min(deadS + tOnEffS, tOffEffS);
+    const d1 = integrateRlWindow(rl, tOffEffS, deadS + tOnEffS, share);
+    const d2 = integrateRlWindow(rl, splitS + tOffEffS, splitS + deadS + tOnEffS, share);
+    const c1 = integrateRlWindow(rl, 0, c1End, share, rdsOhm, vsdTj);
+    const c2 = integrateRlWindow(rl, splitS + deadS + tOnEffS, T, share, rdsOhm, vsdTj);
+    const diodeAvgA = (d1.meanInt + d2.meanInt) / T;
+    const condRmsA = Math.sqrt((c1.sqInt + c2.sqInt) / T);
+    pDead = vsdTj * diodeAvgA;
+    pCond = (c1.condEnergyJ + c2.condEnergyJ) / T;
+    timing.iRms = condRmsA;
+    timing.rlLowCommutation = {
+      diodeNs: 2 * gapNs,
+      diodeAvgA,
+      condRmsA,
+    };
   }
 
   // 5) 反向恢复损耗（区分参数缺失未计入 vs 已知为 0；SVPWM 按 36 点正弦半波换流事件积分）
@@ -2015,9 +2043,15 @@ export function solveSingleChannel(
       stepNo: '步骤 4',
       category: 'loss',
       title: 'PWM 稳态导通损耗 P_cond',
-      formula: ev.timing.commutation ? 'P_cond = I_mos × V_on × t_eq / T，按实际换流时序积分，高边含米勒沿的导通压降分量，低边压降受 Vsd 限制。' : 'P_cond = I_rms² × Rds(on)',
+      formula: ev.timing.commutation
+        ? 'P_cond = I_mos × V_on × t_eq / T，按实际换流时序积分，高边含米勒沿的导通压降分量，低边压降受 Vsd 限制。'
+        : ev.timing.rlLowCommutation
+        ? 'P_cond = (1/T)∫ i_mos(t)·min(Vsd, i_mos(t)·Rds) dt，RL 同步低边按真实栅压斜坡有效沟道窗口积分。'
+        : 'P_cond = I_rms² × Rds(on)',
       substitution: ev.timing.commutation
         ? `P_cond = ${f(iPerMosLoad,3)} A × ${f(ev.timing.commutation.dropV,5)} V × ${f(ev.timing.commutation.conductionNs,2)} / ${f(ev.timing.periodNs,2)} ns`
+        : ev.timing.rlLowCommutation
+        ? `有效沟道 I_rms=${f(ev.timing.rlLowCommutation.condRmsA, 3)} A，Rds=${f(rdsOhm * 1000, 3)} mΩ，压降受 Vsd=${f(ev.vsdTj, 3)} V 钳位 → P_cond = ${f(ev.pCond, 4)} W`
         : `P_cond = ${f(ev.timing.iRms, 3)}² × ${f(rdsOhm, 6)} Ω`,
       resultText: `${f(ev.pCond, 4)} W`,
     },
@@ -2054,9 +2088,13 @@ export function solveSingleChannel(
       title: '死区体二极管续流损耗 P_dead',
       formula: ev.timing.commutation
         ? 'P_dead = Vsd × I × t_diode / T。低边 t_diode = 2 × [t_dead + td_on + (1−k_ri)t_ri − td_off − t_rv − k_fi·t_fi]，高边为 0。'
+        : ev.timing.rlLowCommutation
+        ? 'P_dead = (Vsd/T)∫ i_mos(t) dt（RL 同步低边按真实栅压斜坡有效二极管续流窗口积分，双沿总宽 t_diode = 2 × [t_dead + td_on + (1−k_ri)t_ri − td_off − t_rv − k_fi·t_fi]）。'
         : 'Vsd(Tj) = Vsd_25 + TC_vsd × (Tj - 25); P_dead = Vsd(Tj) × I_dead_avg × D_dead × k_dead',
       substitution: ev.timing.commutation
         ? `Vsd=${f(ev.vsdTj,3)} V，I=${f(iPerMosLoad,3)} A，双沿设定死区=${f(ev.timing.deadTimeTotalNs,1)} ns，本管等效二极管续流=${f(ev.timing.commutation.diodeNs,2)} ns`
+        : ev.timing.rlLowCommutation
+        ? `Vsd=${f(ev.vsdTj,3)} V，双沿设定死区=${f(ev.timing.deadTimeTotalNs,1)} ns，本管等效二极管续流=${f(ev.timing.rlLowCommutation.diodeNs,2)} ns，周期平均续流电流=${f(ev.timing.rlLowCommutation.diodeAvgA,4)} A`
         : `Vsd(${f(tj, 0)}°C) = ${f(ev.vsd25, 3)} + (${p.vsdTc}e-3)×(${f(tj - 25, 1)}) = ${f(ev.vsdTj, 3)} V; D_dead=${f(ev.timing.deadDuty * 100, 2)}% → P_dead = ${f(ev.vsdTj, 3)} × ${f(ev.timing.iDeadAvg, 3)} × ${f(ev.timing.deadDuty, 4)} × ${ev.timing.kDead}`,
       resultText: `${f(ev.pDead, 4)} W`,
     },
