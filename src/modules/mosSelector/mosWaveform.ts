@@ -31,7 +31,7 @@ function localConfig(cfg: OperatingConfig, { angleDeg }: WaveOptions, lowDuty?: 
 }
 
 /** Only this adapter knows the host MOS schema. No browser state or file format involved. */
-export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
   const { channel, model } = options;
   const lowSelected = cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
   const original = lowSelected ? evaluateDevice(device, cfg) : undefined;
@@ -82,11 +82,17 @@ export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options =
     if (durationNs && durationNs > 0) input.recovery = { chargeNc: q.recovery, durationNs };
     else warnings.push('没有有效的 trr，未合成反向恢复尖峰。');
   }
-  const capture = simulate(input, input.frequencyHz ? options.cycles : 1, options.rateHz);
   if (r.rl && r.hasPwmEdges) {
     warnings.push('RL 采用理想 PWM 窗口。波形沿内电流连续变化，WCCA 按谷值和峰值估算，纹波大或边沿慢时积分可能偏离。');
   }
-  return { input, capture, highReference: r, reference: low ?? r, warnings: [...warnings, ...capture.warnings] };
+  return { input, highReference: r, reference: low ?? r, warnings };
+}
+
+export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+  const resolved = resolveMosInput(device, cfg, options);
+  const {input} = resolved;
+  const capture = simulate(input, input.frequencyHz ? options.cycles : 1, options.rateHz);
+  return { ...resolved, capture, warnings: [...resolved.warnings, ...capture.warnings] };
 }
 
 export type MosCapture = ReturnType<typeof captureMos>;

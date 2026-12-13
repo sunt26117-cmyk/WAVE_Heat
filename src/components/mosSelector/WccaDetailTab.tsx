@@ -147,6 +147,7 @@ export function WccaDetailTab({
 
         {/* WCCA L1/L2 开关波形推送至示波器主页 */}
         <WavePushPanel
+          key={JSON.stringify([draftCfg.topology, draftCfg.dynoModulation])}
           device={mos}
           cfg={draftCfg}
           dirty={isDirty}

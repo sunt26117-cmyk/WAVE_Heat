@@ -1,95 +1,303 @@
-import {computeDutySample} from '../../shared/modulation';
-import {captureMos, type WaveOptions} from './mosWaveform';
-import {averagePower, type Trace} from './waveform/engine';
-import type {MosfetDevice, OperatingConfig} from './types';
-import type {WavePacketRun} from './wavePush';
+import { computeDutySample } from '../../shared/modulation';
+import { resolveMosInput, type WaveOptions } from './mosWaveform';
+import { averagePower, switchingFractions, type Trace } from './waveform/engine';
+import { gateProfile } from './waveform/gate';
+import type { MosfetDevice, OperatingConfig } from './types';
+import type { WavePacketRun } from './wavePush';
 
 export interface SixOptions extends WaveOptions {
-  depth:number; phase:number; electricalHz:number;
+  depth: number;
+  phase: number;
+  electricalHz: number;
+  fullElectricalCycle?: boolean;
 }
 
-// Rotate one periodic solution, keeping exact edge samples. The new endpoints
-// are interpolated at a single common carrier origin, not at a gate transition.
-function rotate(traces:Trace[],period:number,offset:number,reverse:boolean,phase:string) {
-  const t=traces[0].t;
-  const cut=period*(1-offset);
-  let k=1;
-  while(k<t.length-1 && t[k]<=cut) k++;
-  const order:number[]=[];
-  for(let i=k;i<t.length-1;i++)order.push(i);
-  for(let i=0;i<k;i++)order.push(i);
-  const shifted=(i:number)=>t[i]-cut+(i<k?period:0);
-  const indices=order.filter(i=>shifted(i)>1e-16 && shifted(i)<period-1e-16);
-  const time=Float64Array.from([0,...indices.map(shifted),period]);
-  const out:Trace[]=[];
-  for(const tr of traces) {
-    const side=tr.name.endsWith('_HS')?'H':tr.name.endsWith('_LS')?'L':'';
-    if(!side && !['I_load','DeadTime','P_overlap','I_rr'].includes(tr.name))continue;
-    const dest=reverse?(side==='H'?'L':'H'):side;
-    const sign=reverse && tr.name==='I_load'?-1:1;
-    const name=side?tr.name.slice(0,-2)+phase+dest:tr.name+'_'+phase;
-    const v=new Float32Array(time.length);
-    const f=(cut-t[k-1])/(t[k]-t[k-1]);
-    v[0]=v[v.length-1]=sign*(tr.v[k-1]*(1-f)+tr.v[k]*f);
-    indices.forEach((i,j)=>v[j+1]=sign*tr.v[i]);
-    out.push({name,unit:tr.unit,t:time,v});
+const TAU = 2 * Math.PI;
+export const MAX_ELECTRICAL_CARRIERS = 600;
+const phases = ['A', 'B', 'C'];
+const MAX_POINTS = 600001;
+type Transition = {
+  ns: number;
+  toHigh: boolean;
+  gate: ReturnType<typeof gateProfile>;
+  rr?: { chargeNc: number; durationNs: number };
+};
+
+// Build transitions on an absolute carrier clock. Adjacent clamped DPWM intervals
+// share their gate state; no artificial commutation at a carrier boundary.
+function commands(duties: number[], period: number) {
+  const edges: { ns: number; toHigh: boolean }[] = [];
+  let high = false;
+  function set(ns: number, toHigh: boolean) {
+    if (high !== toHigh) edges.push({ ns, toHigh });
+    high = toHigh;
   }
-  return out;
-}
-
-export function captureSix(device:MosfetDevice,cfg:OperatingConfig,o:SixOptions):WavePacketRun {
-  if (cfg.topology!=='THREE_PHASE_SVPWM' || !(cfg.fswKhz>0) ||
-      ![o.depth,o.phase,o.angleDeg,o.electricalHz].every(Number.isFinite) ||
-      o.depth<0 || o.depth>1 || o.electricalHz<0 || o.electricalHz>cfg.fswKhz*500 ||
-      !Number.isInteger(o.cycles)||o.cycles<1||o.cycles>20)
-    throw Error('请检查调制度 (0–1)、相角、电频率和载波周期数。');
-  const period=1/(cfg.fswKhz*1000);
-  const traces:Trace[]=[];
-  const warnings=new Set<string>(['三相共用中心对齐载波，每周期保持相电流和占空比；反向电流镜像上下管。各位置按单管显示。']);
-  let first:ReturnType<typeof captureMos>|undefined;
-  let meanRef=0;
-  const splitW={current:0,voltage:0};
-  for (let i=0;i<3;i++){
-    const phase='ABC'[i];
-    const runs:Trace[][]=[];
-    let length=1;
-    for(let k=0;k<o.cycles;k++){
-      const angle=(o.angleDeg+360*k*period*o.electricalHz)*Math.PI/180;
-      const duties=computeDutySample(angle+o.phase*Math.PI/180,o.depth,cfg.dynoModulation?.mode??'SVPWM');
-      const hs=[duties.da,duties.db,duties.dc][i];
-      const sin=Math.sin(angle-i*2*Math.PI/3);
-      const scale=Math.abs(sin)<1e-10?0:Math.SQRT2*Math.abs(sin);
-      const reverse=scale>0 && sin<0;
-      const d=100*(reverse?1-hs:hs);
-      const current=cfg.iload;
-      const res=captureMos(device,{...cfg,topology:'HALF_BRIDGE_SYNC',bridgeSide:'HIGH_SIDE',
-        singleSwitchLoadType:'INDUCTIVE',dutyPct:{...cfg.dutyPct,min:d,typ:d,max:d,autoFromTol:false},
-        iload:{...current,min:scale*current.min,typ:scale*current.typ,max:scale*current.max}},
-        {...o,cycles:1,rateHz:undefined});
-      first??=res;
-      res.warnings.forEach(w=>warnings.add(w));
-      meanRef+=res.reference.parts.pSw/o.cycles;
-      splitW.current+=res.capture.audit.splitW.current/o.cycles;
-      splitW.voltage+=res.capture.audit.splitW.voltage/o.cycles;
-      const part=rotate(res.capture.traces,period,reverse?(1+hs)/2:(1-hs)/2,reverse,phase);
-      length+=part[0].t.length-1;
-      if(length>600001)throw Error('每相采样点超过 60 万，请减少周期。');
-      runs.push(part);
+  duties.forEach((d, j) => {
+    const start = (j - 1) * period;
+    set(start, d >= 1 - 1e-12);
+    if (d > 1e-12 && d < 1 - 1e-12) {
+      set(start + ((1 - d) * period) / 2, true);
+      set(start + ((1 + d) * period) / 2, false);
     }
-    const time=new Float64Array(length);
-    const dest=runs[0].map(tr=>({...tr,t:time,v:new Float32Array(length)}));
-    let start=0;
-    runs.forEach((run,k)=>{
-      run[0].t.forEach((t,j)=>time[start+j]=t+k*period);
-      run.forEach((tr,j)=>dest[j].v.set(tr.v,start));
-      start+=run[0].t.length-1;
-    });
-    traces.push(...dest);
+  });
+  return edges;
+}
+
+// One timebase for all 3 legs. Resolve switch instants on both sides of each
+// discontinuity while retaining uniform baseline samples for the current sine.
+function sampleClock(legs: Transition[][], period: number, end: number, dead: number) {
+  const grid: number[] = [];
+  const cycles = end / period;
+  const count = Math.ceil(Math.max(24 * cycles, 512));
+  for (let i = 0; i <= count; i++) grid.push((i * end) / count);
+  const density = Math.max(4, Math.min(64, Math.floor(8500 / cycles) - 4));
+  function boundary(t: number) {
+    grid.push(t - 1e-5, t, t + 1e-5);
   }
-  const power=(re:RegExp)=>traces.filter(tr=>re.test(tr.name)).reduce((s,tr)=>s+averagePower(tr.t,tr.v),0);
-  const base=first!.capture;
-  return {channel:o.channel,reference:first!.reference,referenceOverlapW:meanRef,warnings:[...warnings],
-    capture:{...base,time:traces[0].t as Float64Array<ArrayBuffer>,traces,markers:[],times:undefined,warnings:[...warnings],
-      audit:{highW:power(/^P_[ABC]H$/),lowW:power(/^P_[ABC]L$/),overlapW:power(/^P_overlap_/),
-        splitW,recoveryNc:period*1e9*power(/^I_rr_/)}}};
+  function span(start: number, length: number, n: number) {
+    boundary(start);
+    if (length <= 0) return;
+    for (let j = 1; j < n; j++) grid.push(start + (length * j) / n);
+    boundary(start + length);
+  }
+  for (const leg of legs)
+    for (const { ns, gate: g, rr } of leg) {
+      const e = g.times;
+      for (const t of g.onKnots) boundary(ns + dead + t);
+      for (const t of g.offKnots) boundary(ns + t);
+      span(ns, e.delayOff, 8);
+      span(ns + e.delayOff, e.riseV, density);
+      span(ns + e.delayOff + e.riseV, e.fallI, density);
+      span(ns + g.off, g.tail, 8);
+      span(ns + dead, e.delayOn, 8);
+      span(ns + dead + e.delayOn, e.riseI, density);
+      span(ns + dead + e.delayOn + e.riseI, e.fallV, density);
+      span(ns + dead + g.on, g.top, 8);
+      if (rr) span(ns + dead + e.delayOn + e.riseI, rr.durationNs, 16);
+    }
+  grid.sort((a, b) => a - b);
+  const out = [0];
+  for (const t of grid) if (t > out[out.length - 1] + 1e-8 && t < end - 1e-8) out.push(t);
+  out.push(end);
+  if (out.length > MAX_POINTS) throw Error('六管同步采样超过 60 万点，请改用局部 PWM 周期。');
+  return Float64Array.from(out);
+}
+
+export function captureSix(device: MosfetDevice, cfg: OperatingConfig, o: SixOptions): WavePacketRun {
+  const hz = cfg.fswKhz * 1000;
+  if (
+    cfg.topology !== 'THREE_PHASE_SVPWM' ||
+    !(hz > 0) ||
+    ![hz, o.depth, o.phase, o.angleDeg, o.electricalHz].every(Number.isFinite) ||
+    o.depth < 0 ||
+    o.depth > 1 ||
+    Math.abs(o.electricalHz) > hz / 2 ||
+    !Number.isInteger(o.cycles) ||
+    o.cycles < 1 ||
+    o.cycles > 20
+  )
+    throw Error('请检查调制度 (0–1)、相角、电频率和载波周期数。');
+  if (o.fullElectricalCycle && !o.electricalHz) throw Error('完整电周期需要非零电频率。');
+  const period = 1e9 / hz;
+  const end = o.fullElectricalCycle ? 1e9 / Math.abs(o.electricalHz) : period * o.cycles;
+  if (end / period > MAX_ELECTRICAL_CARRIERS + 1e-7)
+    throw Error('完整电周期超过 600 个载波，请改用局部 PWM 周期。');
+  const angle = (ns: number) => TAU * (o.angleDeg / 360 + ns * 1e-9 * o.electricalHz);
+  const sine = (i: number, ns: number) => Math.sin(angle(ns) - (i * TAU) / 3);
+  const warnings = new Set<string>([
+    '理想平衡正弦相电流，未模拟电机纹波。占空比按每个载波中心更新，沿时序按换流时刻的电流估算。',
+  ]);
+  if (o.electricalHz === 0) warnings.add('0 Hz 固定电角度，三相电流保持不变。');
+  if (Math.abs(o.electricalHz) > hz / 10) warnings.add('每电周期少于 10 个载波，开关损耗估算误差可能较大。');
+
+  // Only obtain gate/charge parameters from a symmetric reference bridge.
+  // Actual high and low timing budgets are checked against successive commands below.
+  function resolve(magnitude: number) {
+    const c = cfg.iload;
+    const k = Math.SQRT2 * magnitude;
+    const r = resolveMosInput(
+      device,
+      {
+        ...cfg,
+        topology: 'HALF_BRIDGE_SYNC',
+        bridgeSide: 'HIGH_SIDE',
+        singleSwitchLoadType: 'INDUCTIVE',
+        dutyPct: { ...cfg.dutyPct, min: 50, typ: 50, max: 50, autoFromTol: false },
+        iload: { ...c, min: k * c.min, typ: k * c.typ, max: k * c.max },
+      },
+      o,
+    );
+    r.warnings.forEach((w) => warnings.add(w.replace(/（裕量 [^）]+）/, '（各沿裕量随电流变化）')));
+    return r;
+  }
+  const { input, reference } = resolve(1);
+  const { busV, ron, diodeV, gate, deadNs: dead, currentA: peak } = input;
+  if (
+    ![busV, ron, diodeV, dead, peak].every(Number.isFinite) ||
+    ron <= 0 ||
+    peak < 0 ||
+    diodeV < 0 ||
+    peak * ron >= busV
+  )
+    throw Error('工况超出分段模型范围，请检查相电流峰值、母线电压和导通电阻。');
+  const phasePeak = reference.iloadInput;
+  const duties = Array.from({ length: Math.ceil(end / period) + 2 }, (_, j) => {
+    const d = computeDutySample(
+      angle((j - 0.5) * period) + (o.phase * Math.PI) / 180,
+      o.depth,
+      cfg.dynoModulation?.mode ?? 'SVPWM',
+    );
+    return [d.da, d.db, d.dc];
+  });
+  let referenceOverlapW = 0;
+  const legs = phases.map((phase, i) => {
+    const edges = commands(
+      duties.map((d) => d[i]),
+      period,
+    );
+    const leg: Transition[] = [];
+    for (const [j, { ns, toHigh }] of edges.entries()) {
+      if (ns >= end) break;
+      // At -T the initial state is only a boundary condition.
+      if (ns <= -period) continue;
+      const window = (edges[j + 1]?.ns ?? end + period) - ns;
+      const s = sine(i, ns);
+      const r = resolve(Math.abs(s) < 1e-12 ? 0 : Math.abs(s));
+      const g = gateProfile(r.input.gate, false, r.input.reference);
+      const incomingHard = toHigh === s >= 0;
+      const rr = incomingHard ? r.input.recovery : undefined;
+      const e = g.times;
+      if (
+        g.on + dead > window + 1e-5 ||
+        g.off > dead + e.delayOn + 1e-5 ||
+        (rr && dead + e.delayOn + e.riseI + rr.durationNs > window)
+      )
+        throw Error(phase + ' 相开关时序超出脉宽或死区，请检查调制度、死区和驱动能力。');
+      if (g.on + dead + g.top > window || g.off + g.tail > window + dead)
+        warnings.add('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
+      if (ns >= 0) {
+        const ref = r.reference;
+        const currentNs = incomingHard ? ref.tRiNs * ref.gd.riseWeight : ref.tFiNs * ref.gd.fallWeight;
+        const voltageNs = incomingHard ? ref.tFvNs : ref.tRvNs;
+        referenceOverlapW += (ref.iPerMosLoad * ((busV + diodeV) * currentNs + (busV * voltageNs) / 2)) / end;
+      }
+      leg.push({ ns, toHigh, gate: g, rr });
+    }
+    return leg;
+  });
+  const ns = sampleClock(legs, period, end, dead);
+  const time = Float64Array.from(ns, (t) => t * 1e-9);
+  const traces: Trace[] = [];
+  const splitW = { current: 0, voltage: 0 };
+  function channel(name: string, unit: string) {
+    const v = new Float32Array(ns.length);
+    traces.push({ name, unit, v, t: time });
+    return v;
+  }
+  function side(id: string) {
+    return {
+      pwm: channel('PWM_' + id, 'V'),
+      vgs: channel('Vgs_' + id, 'V'),
+      ig: channel('Ig_' + id, 'A'),
+      vds: channel('Vds_' + id, 'V'),
+      id: channel('Id_' + id, 'A'),
+      p: channel('P_' + id, 'W'),
+    };
+  }
+  legs.forEach((leg, i) => {
+    const phase = phases[i];
+    const h = side(phase + 'H'),
+      l = side(phase + 'L');
+    const load = channel('I_load_' + phase, 'A');
+    const branch = cfg.parallelCount > 1 ? channel('I_branch_' + phase, 'A') : undefined;
+    const recovery = channel('I_rr_' + phase, 'A'),
+      overlap = channel('P_overlap_' + phase, 'W'),
+      dt = channel('DeadTime_' + phase, '');
+    let pos = -1,
+      prevCurrent = 0;
+    for (let j = 0; j < ns.length; j++) {
+      const t = ns[j];
+      while (pos + 1 < leg.length && leg[pos + 1].ns <= t) pos++;
+      const edge = leg[pos];
+      const toHigh = edge?.toHigh ?? duties[0][i] >= 1 - 1e-12;
+      const age = edge ? t - edge.ns : Infinity;
+      const on = age >= dead;
+      const g = edge?.gate;
+      const incoming = g && on ? g.sample(true, age - dead) : { v: on ? gate.drive : 0, i: 0 };
+      const outgoing = g ? g.sample(false, age) : { v: 0, i: 0 };
+      const hs = toHigh ? incoming : outgoing,
+        ls = toHigh ? outgoing : incoming;
+      h.pwm[j] = toHigh && on ? gate.drive : 0;
+      l.pwm[j] = !toHigh && on ? gate.drive : 0;
+      dt[j] = Number(!on);
+      h.vgs[j] = hs.v;
+      l.vgs[j] = ls.v;
+      h.ig[j] = hs.i;
+      l.ig[j] = ls.i;
+      const s = sine(i, t);
+      load[j] = phasePeak * s;
+      if (branch) branch[j] = peak * s;
+      const reverse = s < 0;
+      const hardOn = toHigh !== reverse;
+      const current = peak * Math.abs(s);
+      // For negative phase current the low switch is the hard-commutating device.
+      const { iFraction, vFraction } = switchingFractions(g ?? null, hardOn, hardOn ? age - dead : age);
+      const rr = edge?.rr;
+      let irr = 0;
+      if (rr && hardOn) {
+        const x = age - dead - edge.gate.times.delayOn - edge.gate.times.riseI;
+        irr = ((2 * rr.chargeNc) / rr.durationNs) * Math.max(0, 1 - Math.abs((2 * x) / rr.durationNs - 1));
+      }
+      recovery[j] = irr;
+      const id = current * iFraction + irr;
+      const freeId = id - current;
+      const share = Math.max(
+        0,
+        Math.min(1, ((reverse ? hs : ls).v - gate.threshold) / (gate.plateau - gate.threshold)),
+      );
+      const clamp = freeId < 0 ? (1 - share) * diodeV + share * Math.min(diodeV, -freeId * ron) : 0;
+      const vds = (busV + clamp) * vFraction + (1 - vFraction) * current * ron;
+      h.id[j] = reverse ? freeId : id;
+      l.id[j] = reverse ? id : freeId;
+      h.vds[j] = reverse ? busV - vds : vds;
+      l.vds[j] = reverse ? vds : busV - vds;
+      h.p[j] = h.id[j] * h.vds[j];
+      l.p[j] = l.id[j] * l.vds[j];
+      overlap[j] = (busV + clamp) * current * iFraction * vFraction;
+      const currentW = vFraction === 1 ? overlap[j] : 0;
+      if (j) splitW.current += ((prevCurrent + currentW) * 0.5 * (t - ns[j - 1])) / end;
+      prevCurrent = currentW;
+    }
+  });
+  const power = (re: RegExp) =>
+    traces.filter((tr) => re.test(tr.name)).reduce((s, tr) => s + averagePower(tr.t, tr.v), 0);
+  const overlapW = power(/^P_overlap_/);
+  splitW.voltage = overlapW - splitW.current;
+  return {
+    channel: o.channel,
+    reference,
+    referenceOverlapW,
+    warnings: [...warnings],
+    capture: {
+      time,
+      traces,
+      markers: [],
+      times: undefined,
+      warnings: [...warnings],
+      periodS: period * 1e-9,
+      metadata: {
+        dataProvenance: 'simulated_switching',
+        sourceModel: o.model,
+        timebasePolicy: 'adaptive-solver',
+        sampleRate: null,
+      },
+      audit: {
+        highW: power(/^P_[ABC]H$/),
+        lowW: power(/^P_[ABC]L$/),
+        overlapW,
+        splitW,
+        recoveryNc: period * power(/^I_rr_/),
+      },
+    },
+  };
 }

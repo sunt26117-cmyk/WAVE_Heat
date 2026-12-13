@@ -1,3 +1,4 @@
+import { MAX_ELECTRICAL_CARRIERS } from '../../modules/mosSelector/sixSwitch';
 import {localDutyPct} from '../../shared/modulation';
 import { useState } from 'react';
 import { Activity, Send } from 'lucide-react';
@@ -42,6 +43,11 @@ export function WavePushPanel({
   const key = JSON.stringify([device, cfg, options, recovery]);
   const update = (patch: Partial<PushOptions>) => setOptions((prev) => ({ ...prev, ...patch }));
   const three = cfg.topology === 'THREE_PHASE_SVPWM';
+  const six = three && (options.six ?? true);
+  const electricalHz = options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? 100;
+  const carriers = cfg.fswKhz * 1000 / Math.abs(electricalHz);
+  const canShowFull = electricalHz !== 0 && carriers <= MAX_ELECTRICAL_CARRIERS + 1e-7;
+  const fullElectricalCycle = six && canShowFull && (options.fullElectricalCycle ?? true);
   const dc = cfg.topology === 'STATIC_SWITCH';
   const canRecover =
     three ||
@@ -53,8 +59,9 @@ export function WavePushPanel({
       if (dirty) onCompute();
       const packet = buildWavePacket(device, cfg, {
         ...options,
-        six:three && options.six,
-        rateHz:three && options.six?undefined:options.rateHz,
+        six, fullElectricalCycle,
+        electricalHz: six ? electricalHz : undefined,
+        rateHz: six ? undefined : options.rateHz,
         cycles: dc ? 1 : options.cycles,
         recovery: canRecover && recovery,
       });
@@ -65,7 +72,7 @@ export function WavePushPanel({
       const side =
         packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
       const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
-      const detail = packet.options.six ? '三相交叠积分 '+overlapW.toFixed(4)+' W · 每位置单管' : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
+      const detail = packet.options.six ? '三相窗口交叠合计 '+overlapW.toFixed(4)+' W · 各位置按单管，不能直接与 WCCA 单管平均值比较' : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
         side
       }交叠积分 ${(packet.side === 'LOW_SIDE' ? 0 : overlapW).toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
 
@@ -123,16 +130,19 @@ export function WavePushPanel({
 
         {!dc && (
           <label className="inline-flex items-center gap-1">
-            <span>周期</span>
+            <span>{six ? '时间窗口' : '周期'}</span>
             <select
               aria-label="周期数"
               className={selectCls}
-              value={options.cycles}
-              onChange={(e) => update({ cycles: +e.target.value })}
+              value={fullElectricalCycle ? 'full' : options.cycles}
+              onChange={(e) => update(e.target.value === 'full'
+                ? { fullElectricalCycle: true }
+                : { cycles: +e.target.value, ...(six && {fullElectricalCycle: false}) })}
             >
+              {six && <option value="full" disabled={!canShowFull}>完整电周期 · 360°</option>}
               {[1, 2, 3, 5, 10].map((n) => (
                 <option key={n} value={n}>
-                  {n}
+                  {n}{six ? " 个 PWM 周期" : ""}
                 </option>
               ))}
             </select>
@@ -142,10 +152,10 @@ export function WavePushPanel({
         <label className="inline-flex items-center gap-1">
           <span>采样</span>
           <select
-            disabled={three && options.six}
+            disabled={six}
             aria-label="波形采样"
             className={selectCls}
-            value={options.rateHz ?? 0}
+            value={six ? 0 : options.rateHz ?? 0}
             onChange={(e) => update({ rateHz: +e.target.value || undefined })}
           >
             <option value={0}>自适应</option>
@@ -198,7 +208,7 @@ export function WavePushPanel({
             <input
               type="range"
               min="0"
-              max={options.six?360:180}
+              max={six?360:180}
               step="1"
               className="w-24 accent-[var(--accent)]"
               value={options.angleDeg}
@@ -214,14 +224,20 @@ export function WavePushPanel({
           </select>
         </label>
         {options.align && <label><input type="checkbox" checked={!!options.falling} onChange={e=>update({falling:e.target.checked})}/> 下降沿（默认上升沿）· 新标签叠加</label>}
-        {three && <label><input type="checkbox" checked={!!options.six} onChange={e=>update({six:e.target.checked,angleDeg:e.target.checked?options.angleDeg:Math.min(options.angleDeg,180),rateHz:undefined})}/> 六管同步 · 自适应</label>}
-        {three && options.six && <>
+        {three && <label><input type="checkbox" checked={six} onChange={e=>update({six:e.target.checked,angleDeg:e.target.checked?options.angleDeg:Math.min(options.angleDeg,180),rateHz:undefined})}/> 六管同步 · 自适应</label>}
+        {six && <>
           <label>调制度 <input className={selectCls+' w-16'} type="number" min="0" max="1" step=".01" value={options.depth??cfg.dynoModulation?.normalizedDepth??.8} onChange={e=>update({depth:+e.target.value})}/></label>
           <label>电压超前电流 ° <input className={selectCls+' w-16'} type="number" value={options.phase??cfg.dynoModulation?.phaseOffsetDeg??0} onChange={e=>update({phase:+e.target.value})}/></label>
-          <label>电频率 Hz <input className={selectCls+' w-16'} type="number" min="0" value={options.electricalHz??0} onChange={e=>update({electricalHz:+e.target.value})}/></label>
-          <span>0 Hz 冻结角度，180° 相差模拟回馈。默认映射 A 相。</span>
+          <label>电频率 Hz <input className={selectCls+' w-20'} type="number" step="any" value={options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? ''} placeholder="100" onChange={e=>update({electricalHz:e.target.value===''?undefined:+e.target.value})}/></label>
+          <span className="text-fg-muted">
+            {options.electricalHz === undefined && (cfg.dynoModulation?.electricalHz == null ? '示例 100 Hz，请按实际电频率修改。' : '已载入测功台电频率。')}
+            {electricalHz === 0 ? '0 Hz 冻结电角度，相电流为直线。' : fullElectricalCycle
+              ? `完整电周期 ${(1000/Math.abs(electricalHz)).toFixed(3)} ms（${carriers.toFixed(1)} 个载波）。`
+              : `${options.cycles} 个 PWM 周期仅覆盖 ${(360*options.cycles/carriers).toFixed(2)}°。${!canShowFull?'完整电周期超过 600 个载波，已切至局部。':''}`}
+            <br/>I_load_A/B/C 为理想三相正弦电流（不含 PWM 纹波），Id 为单管脉冲电流。负频率反转相序。
+          </span>
         </>}
-        {three && !options.six && <span className="text-fg-muted">{cfg.dynoModulation
+        {three && !six && <span className="text-fg-muted">{cfg.dynoModulation
           ? `测功台 ${cfg.dynoModulation.mode} · 相电流正半周 D = ${localDutyPct(cfg.dynoModulation, options.angleDeg).toFixed(2)}%`
           : '局部半桥示意 D = 50%，仅比较所选角度'}</span>}
         {dirty && <span className="text-accent font-medium">推送时自动应用最新工况</span>}

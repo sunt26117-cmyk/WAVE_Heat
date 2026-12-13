@@ -72,6 +72,25 @@ export function averagePower(t: Float64Array, p: Float32Array) {
   return energy / (t[t.length-1] - t[0]);
 }
 
+// Switching progress of the hard-commutating device, referenced to its last gate command.
+export function switchingFractions(profile: ReturnType<typeof gateProfile> | null, high: boolean, age: number, resistive = false) {
+  let iFraction = high ? 1 : 0;
+  let vFraction = 1 - iFraction;
+  if (profile) {
+    const e = profile.times;
+    if (high) {
+      const x = age - e.delayOn;
+      vFraction = 1 - Math.min(1, Math.max(0, (x - e.riseI) / e.fallV));
+      iFraction = resistive ? 1 - vFraction : x < 0 ? 0 : profile.ri(x);
+    } else {
+      const x = age - e.delayOff;
+      vFraction = Math.min(1, Math.max(0, x / e.riseV));
+      iFraction = resistive ? 1 - vFraction : x < e.riseV ? 1 : 1 - profile.fi(x - e.riseV);
+    }
+  }
+  return { iFraction, vFraction };
+}
+
 export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   const { topology, busV, currentA, duty, ron, diodeV, frequencyHz, gate } = input;
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 20 ||
@@ -183,20 +202,7 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
     const lsAge = low ? t - split - dead : t;
     const hs = profile?.sample(high, hsAge) ?? { v: high ? gate.drive : 0, i: 0 };
     const ls = bridge && profile ? profile.sample(low, lsAge) : { v: low ? gate.drive : 0, i: 0 };
-    let iFraction = high ? 1 : 0;
-    let vFraction = 1 - iFraction;
-    if (profile) {
-      const e = profile.times;
-      if (high) {
-        const x = hsAge - e.delayOn;
-        vFraction = 1 - Math.min(1, Math.max(0, (x - e.riseI) / e.fallV));
-        iFraction = resistive ? 1 - vFraction : x < 0 ? 0 : profile.ri(x);
-      } else {
-        const x = hsAge - e.delayOff;
-        vFraction = Math.min(1, Math.max(0, x / e.riseV));
-        iFraction = resistive ? 1 - vFraction : x < e.riseV ? 1 : 1 - profile.fi(x - e.riseV);
-      }
-    }
+    const {iFraction,vFraction} = switchingFractions(profile, high, hsAge, resistive);
     const irr = recovery ? 2 * recovery.chargeNc / recovery.durationNs *
       Math.max(0, 1 - Math.abs(2 * (t - recoveryStart) / recovery.durationNs - 1)) : 0;
     const windingA = input.rl ? rlCurrent(input.rl,t*1e-9) : currentA;

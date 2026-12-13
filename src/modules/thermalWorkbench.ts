@@ -182,7 +182,9 @@ import {
 } from './nativeComputeBridge';
 import {
   buildLossPulsePairs,
+  computeAlignedTopTierScales,
   drawLossEventInspectorCanvas,
+  drawTopTierAxisLabels,
   filterLossEvents,
   filterLossPulsePairs,
   findPulsePairForEventId,
@@ -9685,12 +9687,22 @@ export class ThermalWorkbenchController {
         if (pwVal < pwrMin) pwrMin = pwVal;
         if (pwVal > pwrMax) pwrMax = pwVal;
       }
-      vgsMin = Math.min(-2, vgsMin);
-      vgsMax = Math.max(12, vgsMax * 1.1);
-      vdsMin = Math.min(0, vdsMin);
-      vdsMax = Math.max(10, vdsMax * 1.08);
-      idsMin = Math.min(0, idsMin);
-      idsMax = Math.max(5, idsMax * 1.12);
+      const topScales = computeAlignedTopTierScales(
+        vgsMin,
+        vgsMax,
+        vdsMin,
+        vdsMax,
+        idsMin,
+        idsMax,
+        pad.t,
+        topH
+      );
+      vgsMin = topScales.vgsMin;
+      vgsMax = topScales.vgsMax;
+      vdsMin = topScales.vdsMin;
+      vdsMax = topScales.vdsMax;
+      idsMin = topScales.idsMin;
+      idsMax = topScales.idsMax;
       const pAbsMax = Math.max(10, Math.abs(pwrMax), Math.abs(pwrMin));
       const pPlotMax = Math.max(pAbsMax * 0.18, pwrMax * 1.28);
       const pPlotMin = Math.min(-pAbsMax * 0.08, pwrMin * 1.15);
@@ -9729,6 +9741,13 @@ export class ThermalWorkbenchController {
       ctx.fillRect(wx0, pad.t, Math.max(2, wx1 - wx0), topH);
 
       ctx.save();
+      ctx.strokeStyle = th.isLight ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.38)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(ox + pad.l, topScales.yZero);
+      ctx.lineTo(ox + pad.l + pw, topScales.yZero);
+      ctx.stroke();
       ctx.strokeStyle = th.isLight ? 'rgba(100, 116, 139, 0.30)' : 'rgba(148, 163, 184, 0.25)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -9841,13 +9860,11 @@ export class ThermalWorkbenchController {
       ctx.restore();
 
       // Left axis labels (top tier + bottom tier)
+      drawTopTierAxisLabels(ctx, ox + pad.l - 4, pad.t, topH, topScales, th);
+
       ctx.fillStyle = th.axisText;
       ctx.font = '9.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`${vdsMax.toFixed(0)}V`, ox + pad.l - 4, pad.t + 9);
-      ctx.fillText(`${idsMax.toFixed(0)}A`, ox + pad.l - 4, pad.t + Math.round(topH * 0.52));
-      ctx.fillText('0', ox + pad.l - 4, pad.t + topH);
-
       ctx.fillText(fmtPwrAxis(pPlotMax), ox + pad.l - 4, botTop + 9);
       ctx.fillText('0W', ox + pad.l - 4, Math.min(botTop + botH - 2, Math.max(botTop + 17, yZero + 3)));
 

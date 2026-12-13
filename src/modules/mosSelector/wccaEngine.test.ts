@@ -677,18 +677,18 @@ test('Fix #5 & P_sw split: SVPWM 36-point nonlinear integral matches 360-point r
     Math.abs(res.max.parts.pSw - (res.max.parts.pSwVoltage + res.max.parts.pSwCurrent)) < 1e-12,
   );
 
-  // BLDC preset Typ reference values: P_sw,V ≈ 0.298 W, P_sw,I ≈ 0.165 W, P_sw ≈ 0.463 W
+  // BLDC preset Typ reference values with body-diode clamping (Vbus + Vsd): P_sw,V ≈ 0.298 W, P_sw,I ≈ 0.175 W, P_sw ≈ 0.473 W
   assert.ok(
     Math.abs(res.typ.parts.pSwVoltage - 0.298) < 0.005,
     `Expected P_sw,V ≈ 0.298 W, got ${res.typ.parts.pSwVoltage}`,
   );
   assert.ok(
-    Math.abs(res.typ.parts.pSwCurrent - 0.165) < 0.005,
-    `Expected P_sw,I ≈ 0.165 W, got ${res.typ.parts.pSwCurrent}`,
+    Math.abs(res.typ.parts.pSwCurrent - 0.175) < 0.005,
+    `Expected P_sw,I ≈ 0.175 W, got ${res.typ.parts.pSwCurrent}`,
   );
   assert.ok(
-    Math.abs(res.typ.parts.pSw - 0.463) < 0.005,
-    `Expected P_sw ≈ 0.463 W, got ${res.typ.parts.pSw}`,
+    Math.abs(res.typ.parts.pSw - 0.473) < 0.005,
+    `Expected P_sw ≈ 0.473 W, got ${res.typ.parts.pSw}`,
   );
 
   // Compare 36-point integral against high-density 360-point midpoint integral of sin(θ)^(3/2)
@@ -1057,4 +1057,9 @@ test('Brushed H bridge Push matches both WCCA heat totals while retaining signed
   assert.ok(Math.abs(snap.lowSide!.loss.pTotalW - lowW!) < 1e-5);
   assert.ok(Math.abs(snap.highSide!.loss.pModelPlossTotalW! - high.pPwmTotal) < 1e-5);
   assert.ok(Math.abs(snap.lowSide!.loss.pModelPlossTotalW! - low.pPwmTotal) < 1e-5);
+  // Lower MOS switching windows must capture full dead-time freewheeling + Vds commutation (not cut off at gate edge)
+  const lsLoss = snap.lowSide!.loss;
+  assert.equal(lsLoss.pFreewheelW, 0, 'WCCA pushed LS must absorb dead-time freewheeling into Turn-On / Turn-Off');
+  assert.ok(Math.abs(lsLoss.pUnclassifiedW) < 0.01, `WCCA LS unclassified power should be near zero, got ${lsLoss.pUnclassifiedW}`);
+  assert.ok(lsLoss.pTurnOnW > 0.05 && lsLoss.pTurnOffW > 0.05, 'WCCA LS Turn-On and Turn-Off must capture full dead-time + commutation loss');
 });

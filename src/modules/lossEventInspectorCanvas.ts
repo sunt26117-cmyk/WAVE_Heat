@@ -190,6 +190,145 @@ function fmtPowerAxis(valW: number): string {
   return `${valW.toFixed(1)}W`;
 }
 
+export interface AlignedTopTierScales {
+  zeroFrac: number;
+  yZero: number;
+  vgsMin: number;
+  vgsMax: number;
+  vdsMin: number;
+  vdsMax: number;
+  idsMin: number;
+  idsMax: number;
+  hasNegativeData: boolean;
+  vdsNegActive: boolean;
+  idsNegActive: boolean;
+}
+
+/**
+ * Computes strictly linear, shared-zero-baseline Y scales for Vgs / Vds / Ids
+ * so negative lower-MOS Vds (-Vsd) and Ids (-Iload) render cleanly below a
+ * common horizontal 0-baseline instead of clipping against the bottom border.
+ */
+export function computeAlignedTopTierScales(
+  vgsMinRaw: number,
+  vgsMaxRaw: number,
+  vdsMinRaw: number,
+  vdsMaxRaw: number,
+  idsMinRaw: number,
+  idsMaxRaw: number,
+  padTop: number,
+  topH: number
+): AlignedTopTierScales {
+  const vgLo = Number.isFinite(vgsMinRaw) ? vgsMinRaw : 0;
+  const vgHi = Number.isFinite(vgsMaxRaw) ? vgsMaxRaw : 12;
+  const vdLo = Number.isFinite(vdsMinRaw) ? vdsMinRaw : 0;
+  const vdHi = Number.isFinite(vdsMaxRaw) ? vdsMaxRaw : 50;
+  const idLo = Number.isFinite(idsMinRaw) ? idsMinRaw : 0;
+  const idHi = Number.isFinite(idsMaxRaw) ? idsMaxRaw : 10;
+
+  const vgsPos = Math.max(0, vgHi);
+  const vgsNeg = Math.max(0, -vgLo);
+  const vdsPos = Math.max(0, vdHi);
+  const vdsNeg = Math.max(0, -vdLo);
+  const idsPos = Math.max(0, idHi);
+  const idsNeg = Math.max(0, -idLo);
+
+  const vdsNegActive = vdsNeg > 0.12;
+  const idsNegActive = idsNeg > 0.20;
+  const vgsNegActive = vgsNeg > 0.45;
+  const hasNegativeData = vdsNegActive || idsNegActive || vgsNegActive;
+
+  let zeroFrac = 0.06;
+  if (hasNegativeData) {
+    const rIds = idsNegActive ? idsNeg / Math.max(1e-6, idsPos + idsNeg) : 0;
+    const rVds = vdsNegActive ? vdsNeg / Math.max(1e-6, vdsPos + vdsNeg) : 0;
+    const rVgs = vgsNegActive ? vgsNeg / Math.max(1e-6, vgsPos + vgsNeg) : 0;
+    const maxNegFrac = Math.max(rIds, rVds, rVgs);
+    zeroFrac = Math.min(0.50, Math.max(0.24, maxNegFrac * 0.92));
+  }
+
+  const upFrac = 1 - zeroFrac;
+  const dnFrac = zeroFrac;
+  const makeRange = (cPos: number, cNeg: number, minSpan: number): [number, number] => {
+    const reqPos = cPos / Math.max(1e-6, upFrac * 0.88);
+    const reqNeg = cNeg / Math.max(1e-6, dnFrac * 0.84);
+    const span = Math.max(reqPos, reqNeg, minSpan);
+    return [-dnFrac * span, upFrac * span];
+  };
+
+  const [vgsMin, vgsMax] = makeRange(vgsPos, vgsNeg, 10);
+  const [vdsMin, vdsMax] = makeRange(vdsPos, vdsNeg, Math.max(1.5, (vdsPos + vdsNeg) * 1.12));
+  const [idsMin, idsMax] = makeRange(idsPos, idsNeg, Math.max(2.0, (idsPos + idsNeg) * 1.12));
+  const yZero = padTop + topH * (1 - zeroFrac);
+
+  return {
+    zeroFrac,
+    yZero,
+    vgsMin,
+    vgsMax,
+    vdsMin,
+    vdsMax,
+    idsMin,
+    idsMax,
+    hasNegativeData,
+    vdsNegActive,
+    idsNegActive,
+  };
+}
+
+export function fmtSignedAxisTick(val: number, unit: string): string {
+  const a = Math.abs(val);
+  if (a >= 1000) return `${(val / 1000).toFixed(1)}k${unit}`;
+  if (a >= 10) return `${val.toFixed(0)}${unit}`;
+  return `${val.toFixed(1)}${unit}`;
+}
+
+export function drawTopTierAxisLabels(
+  ctx: CanvasRenderingContext2D,
+  xRight: number,
+  padTop: number,
+  topH: number,
+  scales: AlignedTopTierScales,
+  th: { axisText: string; cyan: string; green: string; yellow: string }
+): void {
+  ctx.font = '9px "JetBrains Mono", monospace';
+  ctx.textAlign = 'right';
+
+  // Top ticks: Vds max (cyan) & Ids max (green)
+  ctx.fillStyle = th.cyan;
+  ctx.fillText(fmtSignedAxisTick(scales.vdsMax, 'V'), xRight, padTop + 9);
+  ctx.fillStyle = th.green;
+  ctx.fillText(fmtSignedAxisTick(scales.idsMax, 'A'), xRight, padTop + 19);
+
+  // Shared 0 baseline tick
+  const zeroLabelY = Math.max(padTop + 29, Math.min(padTop + topH - 2, scales.yZero + 3));
+  ctx.fillStyle = th.axisText;
+  ctx.fillText('0', xRight, zeroLabelY);
+
+  // Bottom negative ticks when negative data is present
+  if (scales.hasNegativeData) {
+    const botY = padTop + topH - 1;
+    const roomBelowZero = botY - zeroLabelY;
+    if (scales.idsNegActive && scales.vdsNegActive && roomBelowZero >= 22) {
+      ctx.fillStyle = th.cyan;
+      ctx.fillText(fmtSignedAxisTick(scales.vdsMin, 'V'), xRight, botY - 10);
+      ctx.fillStyle = th.green;
+      ctx.fillText(fmtSignedAxisTick(scales.idsMin, 'A'), xRight, botY);
+    } else if (roomBelowZero >= 10) {
+      if (scales.idsNegActive) {
+        ctx.fillStyle = th.green;
+        ctx.fillText(fmtSignedAxisTick(scales.idsMin, 'A'), xRight, botY);
+      } else if (scales.vdsNegActive) {
+        ctx.fillStyle = th.cyan;
+        ctx.fillText(fmtSignedAxisTick(scales.vdsMin, 'V'), xRight, botY);
+      } else {
+        ctx.fillStyle = th.yellow;
+        ctx.fillText(fmtSignedAxisTick(scales.vgsMin, 'V'), xRight, botY);
+      }
+    }
+  }
+}
+
 function drawPairedEdgeSubPanel(
   ctx: CanvasRenderingContext2D,
   res: MosWaveformLossResult,
@@ -261,15 +400,22 @@ function drawPairedEdgeSubPanel(
       if (pVal > pwrMax) pwrMax = pVal;
     }
   }
-  if (!Number.isFinite(vgsMin)) { vgsMin = 0; vgsMax = 12; }
-  if (!Number.isFinite(vdsMin)) { vdsMin = 0; vdsMax = 50; }
-  if (!Number.isFinite(idsMin)) { idsMin = 0; idsMax = 10; }
-  vgsMin = Math.min(-2, vgsMin);
-  vgsMax = Math.max(12, vgsMax * 1.12);
-  vdsMin = Math.min(0, vdsMin);
-  vdsMax = Math.max(10, vdsMax * 1.08);
-  idsMin = Math.min(0, idsMin * 1.08);
-  idsMax = Math.max(5, idsMax * 1.12);
+  const topScales = computeAlignedTopTierScales(
+    vgsMin,
+    vgsMax,
+    vdsMin,
+    vdsMax,
+    idsMin,
+    idsMax,
+    pad.t,
+    topH
+  );
+  vgsMin = topScales.vgsMin;
+  vgsMax = topScales.vgsMax;
+  vdsMin = topScales.vdsMin;
+  vdsMax = topScales.vdsMax;
+  idsMin = topScales.idsMin;
+  idsMax = topScales.idsMax;
 
   const pAbsMax = Math.max(5, Math.abs(pwrMax), Math.abs(pwrMin));
   const pPlotMax = Math.max(pAbsMax * 0.2, pwrMax * 1.25);
@@ -312,6 +458,13 @@ function drawPairedEdgeSubPanel(
   ctx.fillRect(wx0, pad.t, Math.max(2, wx1 - wx0), topH);
 
   ctx.save();
+  ctx.strokeStyle = th.isLight ? 'rgba(100,116,139,0.45)' : 'rgba(148,163,184,0.38)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(ox + pad.l, topScales.yZero);
+  ctx.lineTo(ox + pad.l + pw, topScales.yZero);
+  ctx.stroke();
   ctx.strokeStyle = th.isLight ? 'rgba(100,116,139,0.28)' : 'rgba(148,163,184,0.25)';
   ctx.setLineDash([3, 3]);
   ctx.beginPath();
@@ -435,13 +588,11 @@ function drawPairedEdgeSubPanel(
   ctx.restore();
 
   // Left Y-axis ticks (top tier & bottom power tier)
+  drawTopTierAxisLabels(ctx, ox + pad.l - 4, pad.t, topH, topScales, th);
+
   ctx.fillStyle = th.axisText;
   ctx.font = '9px "JetBrains Mono", monospace';
   ctx.textAlign = 'right';
-  ctx.fillText(`${vdsMax.toFixed(0)}V`, ox + pad.l - 4, pad.t + 9);
-  ctx.fillText(`${idsMax.toFixed(0)}A`, ox + pad.l - 4, pad.t + Math.round(topH * 0.55));
-  ctx.fillText(idsMin < -0.5 ? `${idsMin.toFixed(0)}A` : '0', ox + pad.l - 4, pad.t + topH);
-
   ctx.fillText(fmtPowerAxis(pPlotMax), ox + pad.l - 4, botTop + 9);
   ctx.fillText('0W', ox + pad.l - 4, Math.max(botTop + 18, Math.min(botTop + botH - 2, yZero + 3)));
 
@@ -590,15 +741,22 @@ export function drawLossEventInspectorCanvas(
     if (pVal < pwrMin) pwrMin = pVal;
     if (pVal > pwrMax) pwrMax = pVal;
   }
-  if (!Number.isFinite(vgsMin)) { vgsMin = 0; vgsMax = 12; }
-  if (!Number.isFinite(vdsMin)) { vdsMin = 0; vdsMax = 50; }
-  if (!Number.isFinite(idsMin)) { idsMin = 0; idsMax = 10; }
-  vgsMin = Math.min(-2, vgsMin);
-  vgsMax = Math.max(12, vgsMax * 1.12);
-  vdsMin = Math.min(0, vdsMin);
-  vdsMax = Math.max(10, vdsMax * 1.08);
-  idsMin = Math.min(0, idsMin * 1.08);
-  idsMax = Math.max(5, idsMax * 1.12);
+  const ovScales = computeAlignedTopTierScales(
+    vgsMin,
+    vgsMax,
+    vdsMin,
+    vdsMax,
+    idsMin,
+    idsMax,
+    pad.t,
+    topH
+  );
+  vgsMin = ovScales.vgsMin;
+  vgsMax = ovScales.vgsMax;
+  vdsMin = ovScales.vdsMin;
+  vdsMax = ovScales.vdsMax;
+  idsMin = ovScales.idsMin;
+  idsMax = ovScales.idsMax;
   const pAbsMax = Math.max(5, Math.abs(pwrMax), Math.abs(pwrMin));
   const pPlotMax = Math.max(pAbsMax * 0.2, pwrMax * 1.2);
   const pPlotMin = Math.min(-pAbsMax * 0.1, pwrMin * 1.15);
@@ -630,6 +788,16 @@ export function drawLossEventInspectorCanvas(
     ctx.fillRect(bx0, pad.t, bw, 3);
     hitRects.push({ eventId: ev.id, x0: bx0 - 4, x1: bx0 + bw + 4 });
   }
+
+  ctx.save();
+  ctx.strokeStyle = th.isLight ? 'rgba(100,116,139,0.45)' : 'rgba(148,163,184,0.38)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.moveTo(pad.l, ovScales.yZero);
+  ctx.lineTo(pad.l + pw, ovScales.yZero);
+  ctx.stroke();
+  ctx.restore();
 
   const drawEnv = (arr: Float32Array, mn: number, mx: number, color: string, lw: number) => {
     ctx.strokeStyle = color;
@@ -676,12 +844,11 @@ export function drawLossEventInspectorCanvas(
   ctx.restore();
 
   // Axes & Header
+  drawTopTierAxisLabels(ctx, pad.l - 5, pad.t, topH, ovScales, th);
+
   ctx.fillStyle = th.axisText;
   ctx.font = '9px "JetBrains Mono", monospace';
   ctx.textAlign = 'right';
-  ctx.fillText(`${vdsMax.toFixed(0)}V`, pad.l - 5, pad.t + 9);
-  ctx.fillText(`${idsMax.toFixed(0)}A`, pad.l - 5, pad.t + Math.round(topH * 0.55));
-  ctx.fillText('0', pad.l - 5, pad.t + topH);
   ctx.fillText(fmtPowerAxis(pPlotMax), pad.l - 5, botTop + 9);
   ctx.fillText('0W', pad.l - 5, Math.max(botTop + 18, Math.min(botTop + botH - 2, yZero + 3)));
 

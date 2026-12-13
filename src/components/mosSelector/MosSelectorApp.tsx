@@ -272,13 +272,14 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const handleConfigChange = (patch: Partial<OperatingConfig>) => {
     setAppliedDynoFp(null);
     deviceExchange.send();
-    setCfg((prev) => ({ ...prev, ...patch, dynoModulation: undefined }));
+    setCfg((prev) => ({ ...prev, ...patch,
+      dynoModulation: patch.topology && patch.topology !== prev.topology ? undefined : prev.dynoModulation }));
     setActivePresetId(null);
     setActiveSavedConfigId(null);
   };
 
   const handleApplyPreset = (preset: AutomotivePreset) => {
-    const nextCfg = { ...cfg, ...structuredClone(preset.config) };
+    const nextCfg = { ...cfg, dynoModulation: undefined, ...structuredClone(preset.config) };
     const nextSweep = sanitizeSweepRange(preset.sweep);
     setAppliedDynoFp(null);
     deviceExchange.send();
@@ -554,7 +555,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
       onSendTabToScope(edgeOverlay(tab,built.tab,id,!packet.options.falling));
     } else onSendTabToScope(built.tab);
     onNotify(
-      `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · 交叠 ${built.summary.overlapW.toFixed(3)} W`,
+      `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · ${packet.options.six?'三相窗口合计':''}交叠 ${built.summary.overlapW.toFixed(3)} W`,
       'info',
     );
     return true;

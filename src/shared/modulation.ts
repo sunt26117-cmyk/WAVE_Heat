@@ -33,7 +33,7 @@ export function computeDutySample(
     dc: clamp01(0.5 + vc + vCm),
   };
 }
-export interface ModulationPoint { normalizedDepth:number; phaseOffsetDeg:number; mode:'SVPWM'|'DPWM1' }
+export interface ModulationPoint { normalizedDepth:number; phaseOffsetDeg:number; mode:'SVPWM'|'DPWM1'; electricalHz?: number }
 export function localDutyPct(point:ModulationPoint,currentAngleDeg:number) {
   return 100*computeDutySample((currentAngleDeg+point.phaseOffsetDeg)*Math.PI/180,point.normalizedDepth,point.mode).da;
 }

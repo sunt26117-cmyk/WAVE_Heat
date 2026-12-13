@@ -147,7 +147,7 @@ export function buildOperatingPointSnapshotFromDyno(
     fswKhz.toFixed(2),
     tDeadNs.toFixed(1),
     tAmbC.toFixed(1),
-    modulationMode, modDepthM, input.normalizedDepth, phiCmdDeg, input.electricalAngleDeg ?? 'worst',
+    modulationMode, modDepthM, input.normalizedDepth, input.feHz, phiCmdDeg, input.electricalAngleDeg ?? 'worst',
   ].join('|');
 
   const label =
@@ -210,7 +210,8 @@ export function previewDynoOperatingPointForMosConfig(
   const nextFswKhz = roundTo(Math.max(0.5, snapshot.fswKhz), 3);
 
   const modulation = snapshot.normalizedDepth !== undefined && Number.isFinite(snapshot.normalizedDepth)
-    ? {normalizedDepth:snapshot.normalizedDepth, phaseOffsetDeg:snapshot.phiCmdDeg, mode:snapshot.modulationMode}
+    ? {normalizedDepth:snapshot.normalizedDepth, phaseOffsetDeg:snapshot.phiCmdDeg, mode:snapshot.modulationMode,
+        electricalHz: Number.isFinite(snapshot.feHz) ? snapshot.feHz : undefined}
     : undefined;
   const targetDutyPct = !snapshot.isStall ? 50 : modulation
     ? localDutyPct(modulation, snapshot.iqPeakA<0 ? 270 : 90)

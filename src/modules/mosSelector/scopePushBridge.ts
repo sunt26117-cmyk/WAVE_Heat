@@ -171,6 +171,9 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
   const primaryRun =
     packet.runs.find((r) => r.channel === packet.options.channel) ?? packet.runs[0];
 
+  // A complete electrical cycle opens on the three phase currents. All switching
+  // channels remain available for thermal analysis and edge inspection.
+  const showCurrents = !!(packet.options.six && packet.options.fullElectricalCycle && !packet.options.align);
   const channels: Record<string, WaveformChannel> = {};
   const drawOrder: string[] = [];
 
@@ -207,11 +210,13 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
         ? `mos_${run.channel}_${trace.name.toLowerCase()}`
         : `mos_${trace.name.toLowerCase()}`;
       const displayName = isOverlay ? `[${cornerTag}] ${trace.name}` : trace.name;
-      const visible = isDefaultVisibleSignal(trace.name, packet, run);
+      const phase = /^I_load_([ABC])$/.exec(trace.name)?.[1];
+      const visible = showCurrents ? !!phase : isDefaultVisibleSignal(trace.name, packet, run);
       if (visible) visibleTraceCount++;
 
       const isPower = POWER_SIGNALS.has(trace.name) || trace.unit==='W';
-      const color = getRawPaletteColor(themeId, colorIdx++);
+      const color = getRawPaletteColor(themeId, phase ? 'ABC'.indexOf(phase) + 3 * runIdx : colorIdx);
+      colorIdx++;
       const expr =
         trace.name === 'P_HS'
           ? 'Id_HS(t) * Vds_HS(t)'
@@ -253,7 +258,9 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
 
   // Choose sensible active & trigger channels
   const sideSuffix = packet.options.six ? 'ah' : packet.side === 'LOW_SIDE' ? 'ls' : 'hs';
-  const preferredActive = isOverlay
+  const preferredActive = showCurrents
+    ? (isOverlay ? `mos_${primaryRun.channel}_i_load_a` : 'mos_i_load_a')
+    : isOverlay
     ? `mos_${primaryRun.channel}_vds_${sideSuffix}`
     : `mos_vds_${sideSuffix}`;
   const activeChannelId = channels[preferredActive]
@@ -269,7 +276,8 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
   const freqLabel = isStatic ? 'DC' : `${packet.fswKhz}kHz`;
   const cornerSuffix = isOverlay ? 'ALL' : primaryRun.channel.toUpperCase();
   const rlTag = primaryRun.reference.rl ? '_RL' : '';
-  const fileName = `WCCA_${packet.partNumber}_${packet.options.model}_${cornerSuffix}${rlTag}_${freqLabel}.wcca`;
+  const electricalTag = packet.options.six ? `_fe${packet.options.electricalHz}Hz` : '';
+  const fileName = `WCCA_${packet.partNumber}_${packet.options.model}_${cornerSuffix}${rlTag}_${freqLabel}${electricalTag}.wcca`;
 
   const primaryTime = primaryRun.capture.time;
   const durationSec =
@@ -286,8 +294,9 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
     }
   }
 
-  const pAvgEstW =
-    packet.side === 'LOW_SIDE' && primaryRun.capture.audit.lowW !== null
+  const pAvgEstW = packet.options.six
+    ? primaryRun.capture.audit.highW + (primaryRun.capture.audit.lowW ?? 0)
+    : packet.side === 'LOW_SIDE' && primaryRun.capture.audit.lowW !== null
       ? primaryRun.capture.audit.lowW
       : primaryRun.capture.audit.highW;
 
@@ -308,7 +317,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
     channels,
     drawOrder,
     activeChannelId,
-    separateView: true,
+    separateView: !showCurrents,
     plotMode: 'time',
     view: { startIndex: 0, endIndex: Math.max(1, maxSampleCount) },
     cursors: {

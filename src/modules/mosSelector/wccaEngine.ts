@@ -973,6 +973,9 @@ function evaluateOperatingPoint(
   const validGateLevels = gd.vthEff > 0 && gd.vplEff > gd.vthEff;
   const canSwitch = validGateLevels && !gd.zeroDriveCurrent && !gd.vgsTooLow && gd.iOnEff > 0 && gd.iOffEff > 0;
 
+  const vsd25 = (isMax ? p.vsd.max : isMin ? p.vsd.min : p.vsd.typ) ?? 0.9;
+  const vsdTj = Math.max(0.25, vsd25 + (p.vsdTc / 1000) * (tj - 25));
+
   if (timing.periodDeadExceeded) {
     tOnNs = NaN;
     tOffNs = NaN;
@@ -1009,6 +1012,7 @@ function evaluateOperatingPoint(
     if (cfg.topology === 'THREE_PHASE_SVPWM') {
       svpwmIntegralUsed = true;
       const iPeak = Math.SQRT2 * iPerMosLoad;
+      const vClampI = vbus + vsdTj;
       let sumPSwV = 0;
       let sumPSwI = 0;
 
@@ -1024,7 +1028,7 @@ function evaluateOperatingPoint(
         const tFiInst = qgs2Inst / gd.iOffFiEff;
 
         sumPSwV += 0.5 * vbus * iInst * (tFvNs + tRvNs) * 1e-9 * fswActiveHz;
-        sumPSwI += vbus * iInst * (gd.riseWeight * tRiInst + gd.fallWeight * tFiInst) * 1e-9 * fswActiveHz;
+        sumPSwI += vClampI * iInst * (gd.riseWeight * tRiInst + gd.fallWeight * tFiInst) * 1e-9 * fswActiveHz;
       }
 
       // 正弦半周期 [0, π] 发生硬开关，占全周期 2π 的 0.5
@@ -1042,7 +1046,7 @@ function evaluateOperatingPoint(
       tFiBudgetNs = qgs2PkNc / gd.iOffFiEff;
 
       // Equivalent Qgs2 retains each edge's physical duration and area factor.
-      const denom = vbus * timing.iSwAvg * 1e-9 * fswActiveHz *
+      const denom = vClampI * timing.iSwAvg * 1e-9 * fswActiveHz *
         (gd.riseWeight/gd.iOnRiEff + gd.fallWeight/gd.iOffFiEff);
       qgs2EffNc = denom > 0 ? pSwCurrent / denom : 0;
       tRiNs = qgs2EffNc / gd.iOnRiEff;
@@ -1189,8 +1193,6 @@ function evaluateOperatingPoint(
   }
 
   // 4) 死区体二极管损耗
-  const vsd25 = (isMax ? p.vsd.max : isMin ? p.vsd.min : p.vsd.typ) ?? 0.9;
-  const vsdTj = Math.max(0.25, vsd25 + (p.vsdTc / 1000) * (tj - 25));
   let pDead =
     timing.periodDeadExceeded
       ? NaN
@@ -2032,7 +2034,7 @@ export function solveSingleChannel(
         : isSingleResistive
         ? 'P_sw,V = (1/6)·Vbus·I_sw·(t_fv+t_rv)·f_sw; P_sw,I = 0; 脉宽校核: td_on+t_fv ≤ T_on, td_off+t_rv ≤ T_off'
         : ev.svpwmIntegralUsed
-          ? 'SVPWM 36点半波积分: P_sw,V = (1/2N)Σ 0.5·Vbus·i(θ)·(t_fv+t_rv)·f_sw; P_sw,I = (1/2N)Σ Vbus·i(θ)·(k_ri·t_ri(θ)+k_fi·t_fi(θ))·f_sw; P_sw = P_sw,V + P_sw,I'
+          ? 'SVPWM 36点半波积分: P_sw,V = (1/2N)Σ 0.5·Vbus·i(θ)·(t_fv+t_rv)·f_sw; P_sw,I = (1/2N)Σ (Vbus+Vsd)·i(θ)·(k_ri·t_ri(θ)+k_fi·t_fi(θ))·f_sw; P_sw = P_sw,V + P_sw,I'
           : 'P_sw,V = 0.5·Vbus·I_sw·(t_fv+t_rv)·f_sw·k_comm; P_sw,I = Vbus·I_sw·(k_ri·t_ri+k_fi·t_fi)·f_sw·k_comm; P_sw = P_sw,V + P_sw,I',
       substitution:
         ev.pwmTimingStatus === 'FAIL'

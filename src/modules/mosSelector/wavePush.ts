@@ -12,6 +12,7 @@ export interface PushOptions extends WaveOptions {
   depth?: number;
   phase?: number;
   electricalHz?: number;
+  fullElectricalCycle?: boolean;
   align?: 'Vgs'|'Vds';
   falling?: boolean;
 }
@@ -44,12 +45,15 @@ export function buildWavePacket(
   cfg: OperatingConfig,
   options: PushOptions,
 ): WavePacket {
+  const modulation = options.six && cfg.topology === 'THREE_PHASE_SVPWM' ? {
+    depth: options.depth ?? cfg.dynoModulation?.normalizedDepth ?? .8,
+    phase: options.phase ?? cfg.dynoModulation?.phaseOffsetDeg ?? 0,
+    electricalHz: options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? 0,
+    rateHz: undefined,
+  } : undefined;
   const channels: EvalChannel[] = options.overlay ? ['min', 'typ', 'max'] : [options.channel];
   const runs: WavePacketRun[] = channels.map((ch) => {
-    if (options.six && cfg.topology==='THREE_PHASE_SVPWM') return captureSix(device,cfg,{
-      ...options,channel:ch,depth:options.depth??cfg.dynoModulation?.normalizedDepth??.8,
-      phase:options.phase??cfg.dynoModulation?.phaseOffsetDeg??0,electricalHz:options.electricalHz??0,
-    });
+    if (modulation) return captureSix(device, cfg, { ...options, ...modulation, channel: ch });
     const res = captureMos(device, cfg, { ...options, channel: ch });
     let lossAudit: string | undefined;
     if (cfg.topology === 'HALF_BRIDGE_SYNC') {
@@ -79,7 +83,7 @@ export function buildWavePacket(
     topology: cfg.topology,
     side: cfg.topology === 'HALF_BRIDGE_SYNC' ? cfg.bridgeSide : undefined,
     fswKhz: cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz,
-    options: { ...options },
+    options: { ...options, ...modulation },
     runs,
   };
 }

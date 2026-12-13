@@ -310,12 +310,6 @@ export function analyzeMosWaveformLoss(
   idsCh: WaveformChannel,
   opts: MosWaveformLossOptions = {}
 ): MosWaveformLossResult {
-  // Keep freewheel separate on MOS selector simulations. Captured data retains
-  // the user's window policy and is never augmented with model losses.
-  if (vdsCh.metadata?.dataProvenance === 'simulated_switching' &&
-      vdsCh.metadata.sourceModel?.startsWith('mos_wcca_') && opts.eventParams?.mergeFreewheel === undefined) {
-    opts = { ...opts, eventParams: { ...opts.eventParams, mergeFreewheel: false } };
-  }
   const aligned = alignSwitchingChannels(vgsCh, vdsCh, idsCh, {
     idsDeskewNs: opts.idsDeskewNs,
     tStart: opts.tStart,

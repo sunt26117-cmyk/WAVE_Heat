@@ -15,6 +15,7 @@ import {
   evaluateMosBreakdownAtTj,
   generateMosBreakdownTempLib,
 } from './focThermal/halfBridgeLibExporter';
+import { computeAlignedTopTierScales } from './lossEventInspectorCanvas';
 
 interface SyntheticPwmOpts {
   cycles: number;
@@ -974,6 +975,32 @@ test('Passive always-OFF body-diode low-side with slow di/dt pre-recovery ramp a
   const avgRrNs = (rrEvs.reduce((s, e) => s + (e.tEnd - e.tStart), 0) / rrEvs.length) * 1e9;
   assert.ok(avgRrNs >= 580, `expected passive RR window >= 580ns (350ns ramp + 120ns rise + ringing), got ${avgRrNs.toFixed(1)}ns`);
 });
+
+test('computeAlignedTopTierScales maps 0 to a shared horizontal baseline and keeps negative Vds/Ids strictly below 0 without clipping', () => {
+  const padTop = 22;
+  const topH = 120;
+  // Purely negative lower-MOS zoomed window: Vgs 0..10V, Vds -0.85..-0.05V, Ids -30..-30A
+  const sNeg = computeAlignedTopTierScales(0, 10, -0.85, -0.05, -30, -30, padTop, topH);
+  assert.equal(sNeg.hasNegativeData, true);
+  assert.equal(sNeg.idsNegActive, true);
+  assert.equal(sNeg.vdsNegActive, true);
+
+  const yOf = (val: number, mn: number, mx: number) => padTop + topH - ((val - mn) / (mx - mn)) * topH;
+  // All three channels map 0 to exact sNeg.yZero
+  assert.ok(Math.abs(yOf(0, sNeg.vgsMin, sNeg.vgsMax) - sNeg.yZero) < 1e-6);
+  assert.ok(Math.abs(yOf(0, sNeg.vdsMin, sNeg.vdsMax) - sNeg.yZero) < 1e-6);
+  assert.ok(Math.abs(yOf(0, sNeg.idsMin, sNeg.idsMax) - sNeg.yZero) < 1e-6);
+
+  // Negative Ids (-30A) and negative Vds (-0.85V & -0.05V) sit strictly below yZero and strictly above bottom frame (no clipping!)
+  const yIds = yOf(-30, sNeg.idsMin, sNeg.idsMax);
+  const yVdsFw = yOf(-0.85, sNeg.vdsMin, sNeg.vdsMax);
+  const yVdsOn = yOf(-0.05, sNeg.vdsMin, sNeg.vdsMax);
+  assert.ok(yIds > sNeg.yZero + 10 && yIds < padTop + topH - 2, `Ids=-30A clipped: y=${yIds}, zero=${sNeg.yZero}, bot=${padTop + topH}`);
+  assert.ok(yVdsFw > sNeg.yZero + 10 && yVdsFw < padTop + topH - 2, `Vds=-0.85V clipped: y=${yVdsFw}`);
+  assert.ok(yVdsOn > sNeg.yZero && yVdsOn < yVdsFw, `Vds=-0.05V must stay below 0 line and above -0.85V`);
+  assert.ok(sNeg.vdsMax < 3.0, `zoomed negative Vds should not be squashed by 10V floor, got vdsMax=${sNeg.vdsMax}`);
+});
+
 
 
 

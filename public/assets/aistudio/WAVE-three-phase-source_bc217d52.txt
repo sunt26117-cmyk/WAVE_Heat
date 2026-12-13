@@ -1,0 +1,3718 @@
+WAVE_Heat 三相 Push 波形修复 | 完整源码 | UTF-8
+基于 ddf5596，共 11 个文件，修改 10 个，新增 1 个测试文件。
+
+请将下方各段完整源码按相对路径写入 WAVE_Heat 工程，保留原有 .ts 或 .tsx 扩展名。只提取 BEGIN FILE 和 END FILE 两行之间的内容，标记行和说明不写入源码。如目标文件已有后续修改，请合并并保留这些修改。无需推送 GitHub。
+
+文件清单
+修改 src/components/mosSelector/MosSelectorApp.tsx
+修改 src/components/mosSelector/WavePushPanel.tsx
+修改 src/components/mosSelector/WccaDetailTab.tsx
+修改 src/integration/dynoToMosBridge.ts
+修改 src/modules/mosSelector/mosWaveform.ts
+修改 src/modules/mosSelector/scopePushBridge.ts
+修改 src/modules/mosSelector/sixSwitch.ts
+修改 src/modules/mosSelector/wavePush.ts
+修改 src/modules/mosSelector/waveform/engine.ts
+修改 src/shared/modulation.ts
+新增 src/modules/mosSelector/sixSwitch.test.ts
+
+===== BEGIN FILE src/components/mosSelector/MosSelectorApp.tsx =====
+import {MeasurementReview} from './MeasurementReview';
+import {edgeOverlay} from '../../integration/edgeOverlay';
+import {deviceExchange,loadLibrary as loadInitialDevices} from '../../integration/deviceExchange';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Activity, AlertTriangle, CheckCircle2, Download, Flame, Layers, Scale, X } from 'lucide-react';
+import type { TabState } from '../../types/models';
+import {
+  buildPowerTempModelFromMosWcca,
+  previewDynoOperatingPointForMosConfig,
+  reconcileMeasuredLossWithWcca,
+  thermalSimHub,
+  type DynoOperatingPointSnapshot,
+  type MeasuredLossSnapshot,
+  type PowerTempModel,
+} from '../../integration';
+import type {
+  AutomotivePreset,
+  MosfetDevice,
+  MosfetWccaProject,
+  OperatingConfig,
+  SavedConfigPreset,
+  SavedLocalProjectEntry,
+  SweepSeries,
+} from '../../modules/mosSelector/types';
+import {
+  AUTOMOTIVE_PRESETS,
+  DEFAULT_CONFIG,
+  DEFAULT_DEVICES,
+  normalizeOperatingConfig,
+} from '../../modules/mosSelector/presets';
+import {
+  runDualTempSweepForDevices,
+  runSweepForDevices,
+} from '../../modules/mosSelector/wccaEngine';
+import {
+  exportMultiMosSweepToXlsx,
+  exportWccaReportToXlsx,
+} from '../../modules/mosSelector/xlsxExporter';
+import {
+  buildProjectPayload,
+  downloadProjectFile,
+  loadLocalProjects,
+  loadSavedConfigs,
+  saveLocalProjects,
+  saveSavedConfigs,
+  upsertLocalProject,
+  upsertSavedConfig,
+} from '../../modules/mosSelector/projectFile';
+import { convertWavePacketToScopeTab } from '../../modules/mosSelector/scopePushBridge';
+import type { WavePacket } from '../../modules/mosSelector/wavePush';
+import { ConfigSidebar } from './ConfigSidebar';
+import { ProjectToolbar } from './ProjectToolbar';
+import { CompareTab } from './CompareTab';
+import { WccaDetailTab } from './WccaDetailTab';
+import { SweepTab } from './SweepTab';
+import { LibraryTab } from './LibraryTab';
+
+
+const CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v4';
+const LEGACY_CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v3';
+const PROJECT_META_STORAGE_KEY = 'mosfet_wcca_active_project_meta_v1';
+
+type ActiveTab = 'compare' | 'wcca' | 'sweep' | 'library';
+
+interface SweepRange {
+  start: number;
+  end: number;
+  step: number;
+}
+
+export interface MosSelectorAppProps {
+  getActiveScopeTab?: () => TabState | null | undefined;
+  onSendTabToScope: (tab: TabState) => void;
+  onOpenThermalMultiSource?: () => void;
+  onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
+}
+
+function sanitizeSweepRange(range: SweepRange): SweepRange {
+  const start = Number.isFinite(range.start) ? Math.max(0, range.start) : 5;
+  const step = Number.isFinite(range.step) ? Math.max(0.5, range.step) : 5;
+  const rawEnd = Number.isFinite(range.end) ? range.end : start + step;
+  const end = Math.max(start + step, rawEnd);
+  return { start, end, step };
+}
+
+function loadInitialConfig(): OperatingConfig {
+  try {
+    const raw =
+      localStorage.getItem(CONFIG_STORAGE_KEY) ||
+      localStorage.getItem(LEGACY_CONFIG_STORAGE_KEY);
+    if (raw) {
+      return normalizeOperatingConfig(JSON.parse(raw));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return structuredClone(DEFAULT_CONFIG);
+}
+
+function loadInitialProjectMeta(): { name: string; updatedAt: string | null } {
+  try {
+    const raw = localStorage.getItem(PROJECT_META_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.name === 'string') {
+        return {
+          name: parsed.name || '12V_BLDC_选型工程',
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { name: '12V_BLDC_选型工程', updatedAt: null };
+}
+
+function findMatchingPresetId(cfg: OperatingConfig): string | null {
+  if (cfg.singleSwitchLoadType === 'RL' && ['SINGLE_SWITCH', 'HALF_BRIDGE_SYNC'].includes(cfg.topology)) {
+    return null;
+  }
+  for (const preset of AUTOMOTIVE_PRESETS) {
+    const c = preset.config;
+    if (
+      c.topology === cfg.topology &&
+      c.driveMode === cfg.driveMode &&
+      c.iload?.typ === cfg.iload.typ &&
+      c.fswKhz === cfg.fswKhz &&
+      c.vgs?.typ === cfg.vgs.typ
+    ) {
+      return preset.id;
+    }
+  }
+  return null;
+}
+
+export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
+  getActiveScopeTab,
+  onSendTabToScope,
+  onOpenThermalMultiSource,
+  onNotify,
+}) => {
+  const [devices, setDevices] = useState<MosfetDevice[]>(loadInitialDevices);
+  const [cfg, setCfg] = useState<OperatingConfig>(loadInitialConfig);
+  const [committedCfg, setCommittedCfg] = useState<OperatingConfig>(() =>
+    structuredClone(loadInitialConfig()),
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(() =>
+    findMatchingPresetId(loadInitialConfig()),
+  );
+  const [activeTab, setActiveTab] = useState<ActiveTab>('compare');
+  const [activeIdx, setActiveIdx] = useState<number>(0);
+  const [compareIndices, setCompareIndices] = useState<number[]>(() =>
+    loadInitialDevices().map((_, i) => i),
+  );
+  const [committedCompareIndices, setCommittedCompareIndices] = useState<number[]>(() =>
+    loadInitialDevices().map((_, i) => i),
+  );
+  const [sweepRange, setSweepRange] = useState<SweepRange>({ start: 5, end: 80, step: 5 });
+  const [committedSweepRange, setCommittedSweepRange] = useState<SweepRange>({
+    start: 5,
+    end: 80,
+    step: 5,
+  });
+  const initialMeta = loadInitialProjectMeta();
+  const [projectName, setProjectName] = useState<string>(initialMeta.name);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(initialMeta.updatedAt);
+  const [savedProjects, setSavedProjects] = useState<SavedLocalProjectEntry[]>(loadLocalProjects);
+  const [savedConfigs, setSavedConfigs] = useState<SavedConfigPreset[]>(loadSavedConfigs);
+  const [activeSavedConfigId, setActiveSavedConfigId] = useState<string | null>(null);
+
+  // Phase 2 cross-workspace snapshots from thermalSimHub
+  const [dynoSnapshot, setDynoSnapshot] = useState<DynoOperatingPointSnapshot | null>(
+    () => thermalSimHub.getSnapshot().latestDynoOperatingPoint,
+  );
+  const [measuredLossSnap, setMeasuredLossSnap] = useState<MeasuredLossSnapshot | null>(
+    () => thermalSimHub.getSnapshot().latestMeasuredLoss,
+  );
+  const [thermalCorner,setThermalCorner]=useState<'typ'|'min'|'max'>('typ');
+  const [appliedDynoFp, setAppliedDynoFp] = useState<string | null>(null);
+  const [showDynoPreviewModal, setShowDynoPreviewModal] = useState(false);
+  const [checkedLoss,setCheckedLoss]=useState<{key:string;value:MeasuredLossSnapshot}>();
+  useEffect(()=>{setCheckedLoss(undefined);},[measuredLossSnap?.id,activeIdx,committedCfg,devices]);
+  const [showReconcileCard, setShowReconcileCard] = useState(true);
+
+  useEffect(() => {
+    const unsub = thermalSimHub.subscribe((snap) => {
+      setDynoSnapshot(snap.latestDynoOperatingPoint);
+      setMeasuredLossSnap(snap.latestMeasuredLoss);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    deviceExchange.publish(devices);
+  }, [devices]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+    } catch {
+      // ignore quota errors
+    }
+  }, [cfg]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PROJECT_META_STORAGE_KEY,
+        JSON.stringify({ name: projectName, updatedAt: lastSavedAt }),
+      );
+    } catch {
+      // ignore
+    }
+  }, [projectName, lastSavedAt]);
+
+  useEffect(() => {
+    saveLocalProjects(savedProjects);
+  }, [savedProjects]);
+
+  useEffect(() => {
+    saveSavedConfigs(savedConfigs);
+  }, [savedConfigs]);
+
+  const safeActiveIdx = Math.min(activeIdx, Math.max(0, devices.length - 1));
+
+  const isDirty = useMemo(() => {
+    if (JSON.stringify(cfg) !== JSON.stringify(committedCfg)) return true;
+    if (
+      sweepRange.start !== committedSweepRange.start ||
+      sweepRange.end !== committedSweepRange.end ||
+      sweepRange.step !== committedSweepRange.step
+    ) {
+      return true;
+    }
+    if (compareIndices.length !== committedCompareIndices.length) return true;
+    for (let i = 0; i < compareIndices.length; i++) {
+      if (compareIndices[i] !== committedCompareIndices[i]) return true;
+    }
+    return false;
+  }, [cfg, committedCfg, sweepRange, committedSweepRange, compareIndices, committedCompareIndices]);
+
+  const dualSweep = useMemo(() => {
+    const valid = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
+    const targetIndices = valid.length > 0 ? valid : [safeActiveIdx];
+    return runDualTempSweepForDevices(
+      devices,
+      targetIndices,
+      committedCfg,
+      committedSweepRange.start,
+      committedSweepRange.end,
+      committedSweepRange.step,
+    );
+  }, [devices, committedCompareIndices, safeActiveIdx, committedCfg, committedSweepRange]);
+
+  const handleRunCompute = () => {
+    const sanitizedRange = sanitizeSweepRange(sweepRange);
+    const validCompare = compareIndices.filter((i) => i >= 0 && i < devices.length);
+    const nextCompare = validCompare.length > 0 ? validCompare : [safeActiveIdx];
+    const nextCfg = structuredClone(cfg);
+    setSweepRange(sanitizedRange);
+    setCommittedSweepRange(sanitizedRange);
+    setCommittedCfg(nextCfg);
+    setCompareIndices(nextCompare);
+    setCommittedCompareIndices([...nextCompare]);
+    onNotify(
+      `已完成 MOSFET WCCA 与 25°C/125°C 多管 P-I 计算（${nextCompare.length} 颗器件，${sanitizedRange.start}A ~ ${sanitizedRange.end}A）`,
+      'info',
+    );
+  };
+
+  const handleConfigChange = (patch: Partial<OperatingConfig>) => {
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg((prev) => ({ ...prev, ...patch,
+      dynoModulation: patch.topology && patch.topology !== prev.topology ? undefined : prev.dynoModulation }));
+    setActivePresetId(null);
+    setActiveSavedConfigId(null);
+  };
+
+  const handleApplyPreset = (preset: AutomotivePreset) => {
+    const nextCfg = { ...cfg, dynoModulation: undefined, ...structuredClone(preset.config) };
+    const nextSweep = sanitizeSweepRange(preset.sweep);
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg(nextCfg);
+    setCommittedCfg(structuredClone(nextCfg));
+    setSweepRange(nextSweep);
+    setCommittedSweepRange(nextSweep);
+    setActivePresetId(preset.id);
+    setActiveSavedConfigId(null);
+  };
+
+  const handleSaveSidebarConfig = (name: string) => {
+    const { nextList, saved, overwritten } = upsertSavedConfig(savedConfigs, name, cfg);
+    setSavedConfigs(nextList);
+    setActiveSavedConfigId(saved.id);
+    onNotify(
+      overwritten
+        ? `已更新已保存工况「${saved.name}」`
+        : `已保存工况「${saved.name}」`,
+      'info',
+    );
+  };
+
+  const handleSelectSavedConfig = (id: string) => {
+    const found = savedConfigs.find((c) => c.id === id);
+    if (!found) return;
+    const restored = normalizeOperatingConfig(found.config);
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg(restored);
+    setCommittedCfg(structuredClone(restored));
+    setActiveSavedConfigId(found.id);
+    setActivePresetId(null);
+    onNotify(`已切换工况「${found.name}」并刷新 WCCA 计算`, 'info');
+  };
+
+  const handleDeleteSavedConfig = (id: string) => {
+    const found = savedConfigs.find((c) => c.id === id);
+    setSavedConfigs((prev) => prev.filter((c) => c.id !== id));
+    if (activeSavedConfigId === id) setActiveSavedConfigId(null);
+    if (found) onNotify(`已删除已保存工况「${found.name}」`, 'info');
+  };
+
+  const handleResetConfig = () => {
+    const freshCfg = structuredClone(DEFAULT_CONFIG);
+    const freshRange = { start: 5, end: 80, step: 5 };
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg(freshCfg);
+    setCommittedCfg(structuredClone(freshCfg));
+    setSweepRange(freshRange);
+    setCommittedSweepRange(freshRange);
+    setActivePresetId(AUTOMOTIVE_PRESETS[0].id);
+    setActiveSavedConfigId(null);
+  };
+
+  const handleToggleCompare = (idx: number) => {
+    setCompareIndices((prev) => {
+      if (prev.includes(idx)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((x) => x !== idx);
+      }
+      return [...prev, idx].sort((a, b) => a - b);
+    });
+  };
+
+  const handleInspectDevice = (idx: number) => {
+    setActiveIdx(idx);
+    setActiveTab('wcca');
+  };
+
+  const handleUpdateDevice = (idx: number, updated: MosfetDevice) => {
+    setDevices((prev) => prev.map((d, i) => (i === idx ? updated : d)));
+  };
+
+  const handleImportDevices = (imported: MosfetDevice[]) => {
+    if (imported.length === 0) return;
+    const next = [...devices];
+    const touchedIndices: number[] = [];
+    let latestIdx = safeActiveIdx;
+    for (const item of imported) {
+      const targetKey = item.meta.part_number.trim().toLowerCase();
+      const existIdx = next.findIndex((d) => d.meta.part_number.trim().toLowerCase() === targetKey);
+      if (existIdx >= 0) {
+        next[existIdx] = item;
+        latestIdx = existIdx;
+        touchedIndices.push(existIdx);
+      } else {
+        next.push(item);
+        latestIdx = next.length - 1;
+        touchedIndices.push(latestIdx);
+      }
+    }
+    const mergedCompare = Array.from(new Set([...compareIndices, ...touchedIndices])).sort((a, b) => a - b);
+    setDevices(next);
+    setActiveIdx(latestIdx);
+    setCompareIndices(mergedCompare);
+    setCommittedCompareIndices(mergedCompare);
+  };
+
+  const handleAddDevice = (device: MosfetDevice) => {
+    const next = [...devices, device];
+    const newIdx = next.length - 1;
+    const mergedCompare = Array.from(new Set([...compareIndices, newIdx])).sort((a, b) => a - b);
+    setDevices(next);
+    setActiveIdx(newIdx);
+    setCompareIndices(mergedCompare);
+    setCommittedCompareIndices(mergedCompare);
+  };
+
+  const handleDeleteDevice = (idx: number) => {
+    if (devices.length <= 1) return;
+    setDevices((prev) => prev.filter((_, i) => i !== idx));
+    setActiveIdx((cur) => (cur >= idx ? Math.max(0, cur - 1) : cur));
+    const remap = (prev: number[]) => {
+      const remapped = prev.filter((x) => x !== idx).map((x) => (x > idx ? x - 1 : x));
+      return remapped.length > 0 ? remapped : [0];
+    };
+    setCompareIndices(remap);
+    setCommittedCompareIndices(remap);
+  };
+
+  const handleResetLibrary = () => {
+    const fresh = structuredClone(DEFAULT_DEVICES);
+    const allIdx = fresh.map((_, i) => i);
+    setDevices(fresh);
+    setActiveIdx(0);
+    setCompareIndices(allIdx);
+    setCommittedCompareIndices(allIdx);
+  };
+
+  const handleSaveProject = async (downloadFile: boolean) => {
+    const payload = buildProjectPayload({
+      name: projectName,
+      config: cfg,
+      devices,
+      activeIdx: safeActiveIdx,
+      compareIndices,
+      sweepRange: sanitizeSweepRange(sweepRange),
+      savedConfigs,
+    });
+    setProjectName(payload.projectMeta.name);
+    setLastSavedAt(payload.projectMeta.updatedAt);
+    setSavedProjects((prev) => upsertLocalProject(prev, payload));
+    if (downloadFile) {
+      try {
+        const res = await downloadProjectFile(payload);
+        if (res.canceled) {
+          onNotify(`已保存到本地列表（已取消另存为文件）`, 'info');
+          return;
+        }
+        if (res.saved) {
+          onNotify(`已保存工程并导出：${res.path || res.fileName}`, 'info');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onNotify(`工程已存至本地列表，但导出文件失败：${msg}`, 'warn');
+      }
+    } else {
+      onNotify(`已保存工程「${payload.projectMeta.name}」到本地列表`, 'info');
+    }
+  };
+
+  const handleOpenParsedProject = (project: MosfetWccaProject) => {
+    const clonedDevices = structuredClone(project.devices);
+    const normalizedCfg = normalizeOperatingConfig(project.config);
+    const sanitizedRange = sanitizeSweepRange(project.sweepRange);
+    setDevices(clonedDevices);
+    setAppliedDynoFp(null);
+    thermalSimHub.beginProject();
+    deviceExchange.send();
+    setCfg(normalizedCfg);
+    setCommittedCfg(structuredClone(normalizedCfg));
+    setActivePresetId(findMatchingPresetId(normalizedCfg));
+    setActiveSavedConfigId(null);
+    setActiveIdx(project.activeIdx);
+    setCompareIndices([...project.compareIndices]);
+    setCommittedCompareIndices([...project.compareIndices]);
+    setSweepRange(sanitizedRange);
+    setCommittedSweepRange(sanitizedRange);
+    setProjectName(project.projectMeta.name);
+    setLastSavedAt(project.projectMeta.updatedAt);
+    if (project.savedConfigs && project.savedConfigs.length > 0) {
+      setSavedConfigs((prev) => {
+        const merged = [...structuredClone(project.savedConfigs!)];
+        for (const item of prev) {
+          if (!merged.some((m) => m.name === item.name)) merged.push(item);
+        }
+        return merged.slice(0, 50);
+      });
+    }
+    onNotify(`已打开工程「${project.projectMeta.name}」（${clonedDevices.length} 颗器件）`, 'info');
+  };
+
+  const handleDeleteLocalProject = (id: string) => {
+    setSavedProjects((prev) => prev.filter((e) => e.id !== id));
+  };
+
+  const handleNewProject = () => {
+    const freshDevices = structuredClone(DEFAULT_DEVICES);
+    const freshCfg = structuredClone(DEFAULT_CONFIG);
+    const freshRange = { start: 5, end: 80, step: 5 };
+    const allIdx = freshDevices.map((_, i) => i);
+    setDevices(freshDevices);
+    setAppliedDynoFp(null);
+    thermalSimHub.beginProject();
+    deviceExchange.send();
+    setCfg(freshCfg);
+    setCommittedCfg(structuredClone(freshCfg));
+    setActivePresetId(AUTOMOTIVE_PRESETS[0].id);
+    setActiveIdx(0);
+    setCompareIndices(allIdx);
+    setCommittedCompareIndices(allIdx);
+    setSweepRange(freshRange);
+    setCommittedSweepRange(freshRange);
+    setProjectName(`12V_选型工程_${new Date().toISOString().slice(5, 10)}`);
+    setLastSavedAt(null);
+    onNotify('已新建默认车载 12V 选型工程', 'info');
+  };
+
+  const handleExportMultiPiExcel = async () => {
+    try {
+      const res = await exportMultiMosSweepToXlsx(projectName, devices, committedCfg, dualSweep);
+      if (res.canceled) return;
+      if (res.saved) {
+        onNotify(`已导出多管 25°C/125°C P-I 曲线表：${res.path || res.fileName}`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`导出多管 P-I 曲线表失败：${msg}`, 'warn');
+    }
+  };
+
+  const handleExportExcel = async (currentsOverride?: number[], seriesOverride?: SweepSeries[]) => {
+    try {
+      const validCompare = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
+      const targetIndices = validCompare.length > 0 ? validCompare : [safeActiveIdx];
+      const sweepData =
+        currentsOverride && seriesOverride
+          ? { currents: currentsOverride, series: seriesOverride }
+          : runSweepForDevices(
+              devices,
+              targetIndices,
+              committedCfg,
+              committedSweepRange.start,
+              committedSweepRange.end,
+              committedSweepRange.step,
+            );
+      const res = await exportWccaReportToXlsx(
+        devices,
+        safeActiveIdx,
+        committedCfg,
+        sweepData.currents,
+        sweepData.series,
+      );
+      if (res.canceled) return;
+      if (res.saved) {
+        onNotify(`已导出 WCCA 选型报告：${res.path || res.fileName}`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`导出 WCCA 选型报告失败：${msg}`, 'warn');
+    }
+  };
+
+  const handlePushWavePacket = (packet: WavePacket): boolean => {
+    const built = convertWavePacketToScopeTab(packet);
+    if (packet.options.align) {
+      const tab=getActiveScopeTab?.();
+      if (!tab) throw Error('请先打开参考波形并选中要对齐的通道。');
+      const side=packet.options.six?'ah':packet.side==='LOW_SIDE'?'ls':'hs';
+      const id=built.tab.mosSignalPrefix+packet.options.align.toLowerCase()+'_'+side;
+      onSendTabToScope(edgeOverlay(tab,built.tab,id,!packet.options.falling));
+    } else onSendTabToScope(built.tab);
+    onNotify(
+      `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · ${packet.options.six?'三相窗口合计':''}交叠 ${built.summary.overlapW.toFixed(3)} W`,
+      'info',
+    );
+    return true;
+  };
+
+  const navItems: { id: ActiveTab; label: string }[] = [
+    { id: 'compare', label: '多管对比选型' },
+    { id: 'wcca', label: '单管 WCCA 详评' },
+    { id: 'sweep', label: '电流扫描曲线' },
+    { id: 'library', label: '器件库与导入' },
+  ];
+
+  return (
+    <div className="min-h-full bg-chassis text-fg flex flex-col">
+      {/* Integrated Workspace Sub-Bar (matches FOC DynoLab visual rhythm & 3-theme tokens) */}
+      <div className="bg-panel border-b border-line sticky top-0 z-20 px-4 py-2 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
+          <span className="text-xs font-semibold tracking-wide text-fg whitespace-nowrap shrink-0">
+            MOSFET 车载 12V WCCA 选型台
+          </span>
+          <div className="flex items-center gap-0.5 wvp-seg-track rounded-sm p-0.5 text-[11px] font-medium overflow-x-auto">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setActiveTab(item.id)}
+                  className="wvp-seg-btn wvp-seg-primary px-3 py-1 rounded-xs whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {dynoSnapshot && (
+            <button
+              type="button"
+              onClick={() => setShowDynoPreviewModal(true)}
+              title="预览并将 FOC 测功台推送的稳态工况（严格换算 I_phase_RMS）应用到选型台 Typ 工况"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer border ${
+                appliedDynoFp === dynoSnapshot.fingerprint
+                  ? 'bg-emerald-950/50 border-emerald-500/60 text-emerald-200 hover:bg-emerald-900/50'
+                  : 'bg-amber-950/60 border-amber-500/70 text-amber-200 hover:bg-amber-900/60'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {appliedDynoFp === dynoSnapshot.fingerprint ? '✓ 测功台工况已同步' : '载入测功台工况'}
+              </span>
+            </button>
+          )}
+          <button className="text-xs text-cyan-300 disabled:opacity-50 cursor-pointer" disabled={isDirty || !devices[safeActiveIdx]}
+            onClick={()=>{
+              deviceExchange.send({device:devices[safeActiveIdx],cfg:committedCfg});
+              onNotify('已发送器件与驱动快照。在 FOC 测功台展开器件效率 MAP 查看。','info');
+            }}>发送至测功台</button>
+          <select className="bg-panel text-fg text-xs" aria-label="送热角点"  value={thermalCorner}
+            onChange={e=>setThermalCorner(e.target.value as typeof thermalCorner)}>
+            <option value="typ">送热 Typ</option><option value="max">Max 最劣单管</option><option value="min">Min</option>
+          </select>
+          <button
+            type="button"
+            disabled={isDirty}
+            onClick={() => {
+              const dev = devices[safeActiveIdx];
+              if (!dev) return;
+              const built = buildPowerTempModelFromMosWcca({
+                device: dev,
+                cfg: committedCfg,
+                channel: thermalCorner,
+              });
+              if (!built.ok || !built.model) {
+                onNotify(`无法生成 ${dev.meta.part_number} 的 P(T) 曲线：${built.error || '当前工况无有效损耗'}`, 'warn');
+                return;
+              }
+              const model = built.model;
+              thermalSimHub.pushPowerModel(model);
+              onNotify(
+                `已将 ${dev.meta.part_number} 的 WCCA P(T) 功耗曲线送入「6. 多热源仿真」（${model.points[0].pTotalW.toFixed(2)}W@${model.points[0].tempC}°C → ${model.points[model.points.length - 1].pTotalW.toFixed(2)}W@${model.points[model.points.length - 1].tempC}°C）。`,
+                'info',
+              );
+              onOpenThermalMultiSource?.();
+            }}
+            title="将当前选中 MOSFET 的 WCCA 功耗随温度曲线 P(Tj) 一键送入热工作台「6. 多热源仿真」"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-cyan-600/60 text-cyan-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Flame className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
+            <span>送热仿真 P(T)</span>
+          </button>
+          <button
+            type="button"
+            disabled={isDirty}
+            onClick={() => {
+              const targetIndices =
+                committedCompareIndices.length > 0 ? committedCompareIndices : [safeActiveIdx];
+              const builtModels: PowerTempModel[] = [];
+              const failed: string[] = [];
+              for (const idx of targetIndices) {
+                const dev = devices[idx];
+                if (!dev) continue;
+                const built = buildPowerTempModelFromMosWcca({
+                  device: dev,
+                  cfg: committedCfg,
+                  channel: thermalCorner,
+                });
+                if (built.ok && built.model) {
+                  builtModels.push(built.model);
+                } else {
+                  failed.push(dev.meta.part_number);
+                }
+              }
+              if (builtModels.length === 0) {
+                onNotify('选中的候选器件在当前工况下均未能生成有效 P(T) 曲线，请检查驱动或工况配置。', 'warn');
+                return;
+              }
+              thermalSimHub.pushPowerModelsBatch(builtModels);
+              onNotify(
+                `已将 ${builtModels.length} 颗候选 MOS 的 WCCA P(T) 模型批量送入「6. 多热源仿真」供同板热对比${failed.length ? `（跳过 ${failed.length} 颗无效器件）` : ''}。`,
+                'info',
+              );
+              onOpenThermalMultiSource?.();
+            }}
+            title="将已勾选的多颗对比 MOSFET 的 P(Tj) 曲线批量送入「6. 多热源仿真」，在相同 PCB 热网与 4 阶封装 RC 下对比最高结温"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-indigo-500/60 text-indigo-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5 text-indigo-300" aria-hidden="true" />
+            <span>多管送热对比 ({committedCompareIndices.length || 1})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExportExcel()}
+            title="导出完整 WCCA 选型报告 (.xlsx，含 7 张明细表：多管对比 / 工况边界 / 电流扫描 / 损耗分项 / 桥臂直通校验 / 多管扫描对比 / 公式校核)"
+            className="wvp-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>导出 WCCA 选型报告</span>
+          </button>
+        </div>
+      </div>
+
+      <main className="max-w-[1480px] w-full mx-auto px-4 lg:px-5 py-4 flex-1">
+        <ProjectToolbar
+          projectName={projectName}
+          lastSavedAt={lastSavedAt}
+          deviceCount={devices.length}
+          savedProjects={savedProjects}
+          onChangeProjectName={setProjectName}
+          onSaveProject={handleSaveProject}
+          onOpenParsedProject={handleOpenParsedProject}
+          onDeleteLocalProject={handleDeleteLocalProject}
+          onNewProject={handleNewProject}
+          onNotify={onNotify}
+        />
+
+        {/* Phase 2: Real-waveform Measured Loss vs WCCA Envelope Reconciliation Card */}
+        {!isDirty && measuredLossSnap && devices[safeActiveIdx] && (
+          (() => {
+            const activeDev = devices[safeActiveIdx];
+            const reviewKey=JSON.stringify([measuredLossSnap.id, measuredLossSnap.revision,activeDev,committedCfg]);
+            const accepted=checkedLoss?.key===reviewKey?checkedLoss.value:undefined;
+            const report = reconcileMeasuredLossWithWcca(accepted??measuredLossSnap, activeDev, committedCfg);
+            if(!accepted) report.overallStatus='not_available';
+            if (!report.valid) return null;
+            const statusColor = report.vdsPeakOverDerating?'border-rose-600 bg-rose-950/40':
+              report.overallStatus === 'within_envelope'
+                ? 'border-emerald-600/50 bg-emerald-950/25'
+                : report.overallStatus === 'above_max'
+                  ? 'border-rose-600/60 bg-rose-950/30'
+                  : 'border-amber-600/60 bg-amber-950/25';
+            const statusText = report.vdsPeakOverDerating?'⚠ Vds 超过耐压降额上限':!accepted?'工况待确认':
+              report.overallStatus === 'within_envelope'
+                ? '✓ 落在 WCCA [Min, Max] 包络内'
+                : report.overallStatus === 'above_max'
+                  ? '⚠ 超出 WCCA Max 上限'
+                  : report.overallStatus==='below_min' ? '● 低于 WCCA Min 下限' : '工况待核对';
+            return (
+              <div className={`mb-3 rounded-sm border px-3 py-2 text-xs ${statusColor}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Scale className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                    <span className="font-semibold text-fg">
+                      波形损耗对账 · {activeDev.meta.part_number}
+                    </span>
+                    <span className="text-[11px] font-mono text-fg-secondary">
+                      来源: {measuredLossSnap.label}
+                      {measuredLossSnap.tempC !== undefined ? ` @ ${measuredLossSnap.tempC.toFixed(0)}°C` : ''}
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold text-cyan-200">{statusText}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowReconcileCard((prev) => !prev)}
+                    className="text-[11px] text-fg-muted hover:text-fg underline cursor-pointer"
+                  >
+                    {showReconcileCard ? '收起明细' : '展开明细'}
+                  </button>
+                </div>
+                {showReconcileCard && (
+                  <div className="mt-2 space-y-1.5">
+                    <MeasurementReview key={reviewKey} snapshot={measuredLossSnap} device={activeDev} cfg={committedCfg}
+                      onApply={value=>setCheckedLoss(value?{key:reviewKey,value}:undefined)}/>
+                    {accepted && <div className="overflow-x-auto">
+                      <table className="w-full text-[11px] font-mono border-collapse">
+                        <thead>
+                          <tr className="border-b border-line/60 text-fg-muted text-left">
+                            <th className="py-1 pr-2">对账项</th>
+                            <th className="py-1 px-2 text-right">实测/提取值</th>
+                            <th className="py-1 px-2 text-right">WCCA Min</th>
+                            <th className="py-1 px-2 text-right">WCCA Typ</th>
+                            <th className="py-1 px-2 text-right">WCCA Max</th>
+                            <th className="py-1 px-2 text-right">较 Typ 偏差</th>
+                            <th className="py-1 pl-2">落点结论</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {report.rows
+                            .filter((r) => r.measured !== null)
+                            .map((row) => (
+                              <tr key={row.key} className="border-b border-line/30">
+                                <td className="py-1 pr-2 text-fg">{row.label}</td>
+                                <td className="py-1 px-2 text-right font-semibold text-cyan-200">
+                                  {row.measured!.toFixed(3)} {row.unit}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaMin !== null ? row.wccaMin.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaTyp !== null ? row.wccaTyp.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.wccaMax !== null ? row.wccaMax.toFixed(3) : '--'}
+                                </td>
+                                <td className="py-1 px-2 text-right text-fg-secondary">
+                                  {row.diffVsTypPct !== null
+                                    ? `${row.diffVsTypPct >= 0 ? '+' : ''}${row.diffVsTypPct.toFixed(1)}%`
+                                    : '--'}
+                                </td>
+                                <td
+                                  className={`py-1 pl-2 font-semibold ${
+                                    row.status === 'within_envelope'
+                                      ? 'text-emerald-300'
+                                      : row.status === 'above_max'
+                                        ? 'text-rose-300'
+                                        : 'text-amber-300'
+                                  }`}
+                                >
+                                  {row.status === 'within_envelope'
+                                    ? '包络内'
+                                    : row.status === 'above_max'
+                                      ? '超 Max'
+                                      : row.status==='below_min'?'低 Min':'不可核对'}
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>}
+                    <div className="text-[11px] text-fg-muted">{accepted && report.qrrDoubleCountGuardNote}</div>
+                    {accepted && report.warnings.map((w, idx) => (
+                      <div key={idx} className="text-[11px] text-amber-300">
+                        ▲ {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()
+        )}
+
+        {activeTab === 'library' ? (
+          <LibraryTab
+            devices={devices}
+            activeIdx={safeActiveIdx}
+            cfg={committedCfg}
+            onSelectActive={(idx) => setActiveIdx(idx)}
+            onUpdateDevice={handleUpdateDevice}
+            onImportDevices={handleImportDevices}
+            onAddDevice={handleAddDevice}
+            onDeleteDevice={handleDeleteDevice}
+            onResetLibrary={handleResetLibrary}
+            onNotify={onNotify}
+          />
+        ) : (
+          <div className="flex flex-col lg:flex-row gap-4 items-start">
+            <ConfigSidebar
+              cfg={cfg}
+              activePresetId={activePresetId}
+              savedConfigs={savedConfigs}
+              activeSavedConfigId={activeSavedConfigId}
+              isDirty={isDirty}
+              onChange={handleConfigChange}
+              onApplyPreset={handleApplyPreset}
+              onSaveSidebarConfig={handleSaveSidebarConfig}
+              onSelectSavedConfig={handleSelectSavedConfig}
+              onDeleteSavedConfig={handleDeleteSavedConfig}
+              onResetConfig={handleResetConfig}
+              onRunCompute={handleRunCompute}
+            />
+
+            <div className="flex-1 min-w-0 w-full">
+              {activeTab === 'compare' && (
+                <CompareTab
+                  devices={devices}
+                  activeIdx={safeActiveIdx}
+                  draftCompareIndices={compareIndices}
+                  committedCompareIndices={committedCompareIndices}
+                  committedCfg={committedCfg}
+                  draftSweepRange={sweepRange}
+                  dualSweep={dualSweep}
+                  isDirty={isDirty}
+                  onToggleCompare={handleToggleCompare}
+                  onChangeDraftSweepRange={setSweepRange}
+                  onRunCompute={handleRunCompute}
+                  onInspectDevice={handleInspectDevice}
+                  onExportMultiPiExcel={handleExportMultiPiExcel}
+                />
+              )}
+
+              {activeTab === 'wcca' && (
+                <WccaDetailTab
+                  devices={devices}
+                  activeIdx={safeActiveIdx}
+                  cfg={committedCfg}
+                  draftCfg={cfg}
+                  isDirty={isDirty}
+                  onRunCompute={handleRunCompute}
+                  onSelectActive={(idx) => setActiveIdx(idx)}
+                  onPushWavePacket={handlePushWavePacket}
+                />
+              )}
+
+              {activeTab === 'sweep' && (
+                <SweepTab
+                  devices={devices}
+                  activeIdx={safeActiveIdx}
+                  draftCompareIndices={compareIndices}
+                  committedCompareIndices={committedCompareIndices}
+                  committedCfg={committedCfg}
+                  draftSweepRange={sweepRange}
+                  committedSweepRange={committedSweepRange}
+                  isDirty={isDirty}
+                  onChangeDraftSweepRange={setSweepRange}
+                  onToggleCompare={handleToggleCompare}
+                  onRunCompute={handleRunCompute}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Phase 2: Explicit Non-Mutating Preview Modal for DynoLab Operating Point */}
+      {showDynoPreviewModal && dynoSnapshot && (
+        (() => {
+          const preview = previewDynoOperatingPointForMosConfig(dynoSnapshot, cfg);
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="dynoToMosPreviewTitle"
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowDynoPreviewModal(false);
+              }}
+            >
+              <div className="bg-panel border border-line rounded-sm shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-line bg-elevated/60">
+                  <div>
+                    <h3 id="dynoToMosPreviewTitle" className="text-sm font-semibold text-fg">
+                      载入 FOC 测功台工况预览（显式换算确认）
+                    </h3>
+                    <p className="text-[11px] text-fg-muted mt-0.5">
+                      {dynoSnapshot.label} · 仅更新 Typ 并保留您的 Min/Max 容差带，不静默覆盖
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDynoPreviewModal(false)}
+                    className="p-1 text-fg-muted hover:text-fg cursor-pointer"
+                    aria-label="关闭测功台工况预览"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
+                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono bg-chassis/70 border border-line rounded-xs p-2.5">
+                    <div>
+                      <div className="text-fg-muted">测功台 dq 峰值</div>
+                      <div className="text-fg font-semibold">
+                        Id={dynoSnapshot.idPeakA.toFixed(2)}A, Iq={dynoSnapshot.iqPeakA.toFixed(2)}A
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-fg-muted">
+                        {dynoSnapshot.isStall ? '堵转最劣相电流' : '换算相电流 RMS'}
+                      </div>
+                      <div className="text-cyan-300 font-semibold">
+                        {dynoSnapshot.iPhaseRmsA.toFixed(3)} A
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-fg-muted">转速 / 电频率</div>
+                      <div className="text-fg font-semibold">
+                        {dynoSnapshot.rpm.toFixed(0)} rpm · {dynoSnapshot.feHz.toFixed(1)} Hz
+                      </div>
+                    </div>
+                  </div>
+
+                  <table className="w-full text-xs font-mono border-collapse">
+                    <thead>
+                      <tr className="border-b border-line text-fg-muted text-left">
+                        <th className="py-1.5 pr-2">参数</th>
+                        <th className="py-1.5 px-2">当前值</th>
+                        <th className="py-1.5 px-2">导入后</th>
+                        <th className="py-1.5 pl-2">说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.diffRows.map((row) => (
+                        <tr key={row.field} className="border-b border-line/40">
+                          <td className="py-1.5 pr-2 text-fg">{row.label}</td>
+                          <td className="py-1.5 px-2 text-fg-muted">{row.beforeText}</td>
+                          <td className={`py-1.5 px-2 font-semibold ${row.changed ? 'text-cyan-300' : 'text-fg-secondary'}`}>
+                            {row.afterText} {row.unit !== '-' ? row.unit : ''}
+                          </td>
+                          <td className="py-1.5 pl-2 text-[11px] text-fg-muted">{row.note || ''}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {preview.warnings.length > 0 && (
+                    <div className="rounded-xs border border-amber-500/50 bg-amber-950/30 p-2.5 space-y-1 text-[11px] text-amber-200">
+                      {preview.warnings.map((w, idx) => (
+                        <div key={idx} className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-line bg-elevated/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowDynoPreviewModal(false)}
+                    className="px-3 py-1.5 text-xs border border-line rounded-sm text-fg-secondary hover:text-fg cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCfg(preview.nextCfg);
+                      setCommittedCfg(structuredClone(preview.nextCfg));
+                      setActivePresetId(null);
+                      setActiveSavedConfigId(null);
+                      deviceExchange.send();
+                      setAppliedDynoFp(dynoSnapshot.fingerprint);
+                      setShowDynoPreviewModal(false);
+                      onNotify(
+                        `已应用测功台工况到 MOS 选型台（Vbus=${preview.nextCfg.vbus.typ}V，I=${preview.nextCfg.iload.typ}A，Fsw=${preview.nextCfg.fswKhz}kHz）并立即重算 WCCA。`,
+                        'info',
+                      );
+                    }}
+                    className="wvp-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>应用到选型工况并重算</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      )}
+    </div>
+  );
+};
+
+export default MosSelectorApp;
+
+===== END FILE src/components/mosSelector/MosSelectorApp.tsx =====
+
+===== BEGIN FILE src/components/mosSelector/WavePushPanel.tsx =====
+import { MAX_ELECTRICAL_CARRIERS } from '../../modules/mosSelector/sixSwitch';
+import {localDutyPct} from '../../shared/modulation';
+import { useState } from 'react';
+import { Activity, Send } from 'lucide-react';
+import type { EvalChannel, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
+import { defaultWaveOptions } from '../../modules/mosSelector/mosWaveform';
+import {
+  buildWavePacket,
+  dispatchWavePacket,
+  type PushOptions,
+  type WavePacket,
+} from '../../modules/mosSelector/wavePush';
+
+const selectCls =
+  'rounded-md border border-line-strong bg-elevated py-1 px-1.5 text-xs font-medium text-fg focus:border-accent focus:outline-none';
+
+interface WavePushPanelProps {
+  device: MosfetDevice;
+  cfg: OperatingConfig;
+  dirty: boolean;
+  onCompute: () => void;
+  onPushWavePacket?: (packet: WavePacket) => boolean;
+}
+
+export function WavePushPanel({
+  device,
+  cfg,
+  dirty,
+  onCompute,
+  onPushWavePacket,
+}: WavePushPanelProps) {
+  const [options, setOptions] = useState<PushOptions>({ ...defaultWaveOptions, overlay: false });
+  const [recoveryOverride, setRecoveryOverride] = useState<boolean>();
+  const recovery = recoveryOverride ?? (cfg.topology === 'HALF_BRIDGE_SYNC' || options.recovery);
+  const [status, setStatus] = useState<{
+    key: string;
+    message: string;
+    notes?: string[];
+    audit?: string;
+    error?: boolean;
+  }>();
+
+  const key = JSON.stringify([device, cfg, options, recovery]);
+  const update = (patch: Partial<PushOptions>) => setOptions((prev) => ({ ...prev, ...patch }));
+  const three = cfg.topology === 'THREE_PHASE_SVPWM';
+  const six = three && (options.six ?? true);
+  const electricalHz = options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? 100;
+  const carriers = cfg.fswKhz * 1000 / Math.abs(electricalHz);
+  const canShowFull = electricalHz !== 0 && carriers <= MAX_ELECTRICAL_CARRIERS + 1e-7;
+  const fullElectricalCycle = six && canShowFull && (options.fullElectricalCycle ?? true);
+  const dc = cfg.topology === 'STATIC_SWITCH';
+  const canRecover =
+    three ||
+    cfg.topology === 'HALF_BRIDGE_SYNC' ||
+    (!dc && cfg.singleSwitchLoadType !== 'RESISTIVE' && cfg.singleSwitchHasQrr);
+
+  function push() {
+    try {
+      if (dirty) onCompute();
+      const packet = buildWavePacket(device, cfg, {
+        ...options,
+        six, fullElectricalCycle,
+        electricalHz: six ? electricalHz : undefined,
+        rateHz: six ? undefined : options.rateHz,
+        cycles: dc ? 1 : options.cycles,
+        recovery: canRecover && recovery,
+      });
+      const notes = [...new Set(packet.runs.flatMap((r) => r.warnings))];
+      const count = packet.runs.reduce((n, r) => n + r.capture.traces.length, 0);
+      const selected = packet.runs.find((r) => r.channel === options.channel) ?? packet.runs[0];
+      const { overlapW, highW, lowW } = selected.capture.audit;
+      const side =
+        packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
+      const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
+      const detail = packet.options.six ? '三相窗口交叠合计 '+overlapW.toFixed(4)+' W · 各位置按单管，不能直接与 WCCA 单管平均值比较' : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${
+        side
+      }交叠积分 ${(packet.side === 'LOW_SIDE' ? 0 : overlapW).toFixed(4)} W · 同工况参考 ${selected.referenceOverlapW.toFixed(4)} W`;
+
+      const eventAccepted = dispatchWavePacket(window, packet);
+      const scopeAccepted = onPushWavePacket ? onPushWavePacket(packet) : false;
+      const accepted = scopeAccepted || eventAccepted;
+
+      setStatus({
+        key,
+        message: `${
+          accepted ? '已推送至示波器主页' : '本地已生成'
+        } ${count} 条波形。${detail}`,
+        audit: selected.lossAudit,
+        notes,
+      });
+    } catch (e) {
+      setStatus({ key, error: true, message: '未推送 · ' + (e as Error).message });
+    }
+  }
+
+  return (
+    <div className="w-full border-t border-line pt-3 space-y-2 text-xs text-fg-secondary">
+      <div className="flex flex-wrap gap-x-3 gap-y-2 items-center">
+        <div className="inline-flex items-center gap-1.5 text-fg font-semibold">
+          <Activity className="w-4 h-4 text-accent" aria-hidden="true" />
+          <span>波形推送 (示波器主页)</span>
+        </div>
+
+        <label className="inline-flex items-center gap-1">
+          <span>工况</span>
+          <select
+            aria-label="波形工况"
+            className={selectCls}
+            value={options.channel}
+            onChange={(e) => update({ channel: e.target.value as EvalChannel })}
+          >
+            <option value="min">Min</option>
+            <option value="typ">Typ</option>
+            <option value="max">Max</option>
+          </select>
+        </label>
+
+        <label className="inline-flex items-center gap-1">
+          <span>模型</span>
+          <select
+            aria-label="波形模型"
+            className={selectCls}
+            value={options.model}
+            onChange={(e) => update({ model: e.target.value as PushOptions['model'] })}
+          >
+            <option value="L1">L1 · WCCA 时序</option>
+            <option value="L2">L2 · 电荷积分</option>
+          </select>
+        </label>
+
+        {!dc && (
+          <label className="inline-flex items-center gap-1">
+            <span>{six ? '时间窗口' : '周期'}</span>
+            <select
+              aria-label="周期数"
+              className={selectCls}
+              value={fullElectricalCycle ? 'full' : options.cycles}
+              onChange={(e) => update(e.target.value === 'full'
+                ? { fullElectricalCycle: true }
+                : { cycles: +e.target.value, ...(six && {fullElectricalCycle: false}) })}
+            >
+              {six && <option value="full" disabled={!canShowFull}>完整电周期 · 360°</option>}
+              {[1, 2, 3, 5, 10].map((n) => (
+                <option key={n} value={n}>
+                  {n}{six ? " 个 PWM 周期" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        <label className="inline-flex items-center gap-1">
+          <span>采样</span>
+          <select
+            disabled={six}
+            aria-label="波形采样"
+            className={selectCls}
+            value={six ? 0 : options.rateHz ?? 0}
+            onChange={(e) => update({ rateHz: +e.target.value || undefined })}
+          >
+            <option value={0}>自适应</option>
+            {[100, 500, 1000].map((n) => (
+              <option key={n} value={n * 1e6}>
+                {n} MS/s
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <button
+          type="button"
+          id="btn_push_wave"
+          onClick={push}
+          title={dirty ? '先应用左侧参数并计算，再推送当前器件波形到示波器主页' : '生成波形并推送到示波器主页'}
+          className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-accent hover:bg-accent-hover py-1.5 px-3.5 font-semibold text-accent-fg transition-colors cursor-pointer whitespace-nowrap"
+        >
+          <Send className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Push 波形</span>
+        </button>
+      </div>
+
+      <div className="flex flex-wrap gap-x-4 gap-y-2 items-center">
+        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={options.overlay}
+            onChange={(e) => update({ overlay: e.target.checked })}
+            className="rounded border-line-strong accent-[var(--accent)]"
+          />
+          <span>Min / Typ / Max 叠加</span>
+        </label>
+
+        {canRecover && (
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={recovery}
+              onChange={(e) => setRecoveryOverride(e.target.checked)}
+              className="rounded border-line-strong accent-[var(--accent)]"
+            />
+            <span>反向恢复估算</span>
+          </label>
+        )}
+
+        {three && (
+          <label className="inline-flex items-center gap-2">
+            <span>电角度</span>
+            <input
+              type="range"
+              min="0"
+              max={six?360:180}
+              step="1"
+              className="w-24 accent-[var(--accent)]"
+              value={options.angleDeg}
+              onChange={(e) => update({ angleDeg: +e.target.value })}
+            />
+            <span className="font-mono tabular-nums text-fg">{options.angleDeg}°</span>
+          </label>
+        )}
+
+        <label>对齐当前示波器活动通道
+          <select className={selectCls} value={options.align??''} onChange={e=>update({align:(e.target.value||undefined) as PushOptions['align']})}>
+            <option value="">关闭</option><option>Vgs</option><option>Vds</option>
+          </select>
+        </label>
+        {options.align && <label><input type="checkbox" checked={!!options.falling} onChange={e=>update({falling:e.target.checked})}/> 下降沿（默认上升沿）· 新标签叠加</label>}
+        {three && <label><input type="checkbox" checked={six} onChange={e=>update({six:e.target.checked,angleDeg:e.target.checked?options.angleDeg:Math.min(options.angleDeg,180),rateHz:undefined})}/> 六管同步 · 自适应</label>}
+        {six && <>
+          <label>调制度 <input className={selectCls+' w-16'} type="number" min="0" max="1" step=".01" value={options.depth??cfg.dynoModulation?.normalizedDepth??.8} onChange={e=>update({depth:+e.target.value})}/></label>
+          <label>电压超前电流 ° <input className={selectCls+' w-16'} type="number" value={options.phase??cfg.dynoModulation?.phaseOffsetDeg??0} onChange={e=>update({phase:+e.target.value})}/></label>
+          <label>电频率 Hz <input className={selectCls+' w-20'} type="number" step="any" value={options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? ''} placeholder="100" onChange={e=>update({electricalHz:e.target.value===''?undefined:+e.target.value})}/></label>
+          <span className="text-fg-muted">
+            {options.electricalHz === undefined && (cfg.dynoModulation?.electricalHz == null ? '示例 100 Hz，请按实际电频率修改。' : '已载入测功台电频率。')}
+            {electricalHz === 0 ? '0 Hz 冻结电角度，相电流为直线。' : fullElectricalCycle
+              ? `完整电周期 ${(1000/Math.abs(electricalHz)).toFixed(3)} ms（${carriers.toFixed(1)} 个载波）。`
+              : `${options.cycles} 个 PWM 周期仅覆盖 ${(360*options.cycles/carriers).toFixed(2)}°。${!canShowFull?'完整电周期超过 600 个载波，已切至局部。':''}`}
+            <br/>I_load_A/B/C 为理想三相正弦电流（不含 PWM 纹波），Id 为单管脉冲电流。负频率反转相序。
+          </span>
+        </>}
+        {three && !six && <span className="text-fg-muted">{cfg.dynoModulation
+          ? `测功台 ${cfg.dynoModulation.mode} · 相电流正半周 D = ${localDutyPct(cfg.dynoModulation, options.angleDeg).toFixed(2)}%`
+          : '局部半桥示意 D = 50%，仅比较所选角度'}</span>}
+        {dirty && <span className="text-accent font-medium">推送时自动应用最新工况</span>}
+      </div>
+
+      {status?.key === key && (
+        <div
+          role="status"
+          className={
+            status.error
+              ? 'wvp-alert-danger rounded-md border px-2.5 py-2 text-xs'
+              : 'wvp-alert-info rounded-md border px-2.5 py-2 text-xs space-y-1'
+          }
+        >
+          <p className="font-medium">{status.message}</p>
+          {status.audit && <pre className="overflow-x-auto text-[11px]">{status.audit}</pre>}
+          {status.notes?.map((note) => (
+            <p className="text-amber-500 text-[11.5px]" key={note}>
+              ▲ {note}
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+===== END FILE src/components/mosSelector/WavePushPanel.tsx =====
+
+===== BEGIN FILE src/components/mosSelector/WccaDetailTab.tsx =====
+import { useMemo } from 'react';
+import { Calculator, Play } from 'lucide-react';
+import type {
+  GateDriveResult,
+  MosfetDevice,
+  OperatingConfig,
+} from '../../modules/mosSelector/types';
+import { evaluateDevice } from '../../modules/mosSelector/wccaEngine';
+import type { WavePacket } from '../../modules/mosSelector/wavePush';
+import { fmtNum, VerdictText } from './StatusText';
+import { FormulaAuditSection } from './FormulaAuditSection';
+import { WavePushPanel } from './WavePushPanel';
+
+interface WccaDetailTabProps {
+  devices: MosfetDevice[];
+  activeIdx: number;
+  cfg: OperatingConfig;
+  draftCfg: OperatingConfig;
+  isDirty: boolean;
+  onRunCompute: () => void;
+  onSelectActive: (idx: number) => void;
+  onPushWavePacket?: (packet: WavePacket) => boolean;
+}
+
+function formatOffCurrents(gd: GateDriveResult) {
+  return [gd.iOffDelayEff, gd.iOffFiEff].map((i) => (i * 1000).toFixed(2)).join(' / ');
+}
+
+const SEGMENTS = [
+  { key: 'pCond', label: '导通 P_cond', color: '#2563eb' },
+  { key: 'pSw', label: '开关 P_sw', color: '#ea580c' },
+  { key: 'pDead', label: '死区体二极管 P_dead', color: '#9333ea' },
+  { key: 'pRr', label: '反向恢复 P_rr', color: '#dc2626' },
+  { key: 'pOss', label: '输出电容 P_oss', color: '#0891b2' },
+  { key: 'pGateMos', label: '管内栅极 P_gate_mos', color: '#64748b' },
+] as const;
+
+export function WccaDetailTab({
+  devices,
+  activeIdx,
+  cfg,
+  draftCfg,
+  isDirty,
+  onRunCompute,
+  onSelectActive,
+  onPushWavePacket,
+}: WccaDetailTabProps) {
+  const mos = devices[activeIdx] || devices[0];
+  const res = useMemo(() => evaluateDevice(mos, cfg), [mos, cfg]);
+
+  const warnings: { level: 'err' | 'warn'; text: string }[] = [];
+  if (res.error) {
+    warnings.push({ level: 'err', text: res.error });
+  } else if (res.max && res.derating) {
+    if (res.derating.vdsStatus === 'FAIL') {
+      warnings.push({ level: 'err', text: res.derating.vdsMessage });
+    } else if (res.derating.vdsStatus === 'WARN') {
+      warnings.push({ level: 'warn', text: res.derating.vdsMessage });
+    }
+    if (res.derating.vgsStatus === 'FAIL') {
+      warnings.push({ level: 'err', text: res.derating.vgsMessage });
+    } else if (res.derating.vgsStatus === 'WARN') {
+      warnings.push({ level: 'warn', text: res.derating.vgsMessage });
+    }
+    if (res.derating.pwmTimingStatus === 'FAIL') {
+      warnings.push({ level: 'err', text: res.derating.pwmTimingMessage });
+    } else if (res.derating.pwmTimingStatus === 'WARN') {
+      warnings.push({ level: 'warn', text: res.derating.pwmTimingMessage });
+    }
+    if (res.max.feasibleMaxNote) {
+      warnings.push({ level: 'warn', text: res.max.feasibleMaxNote });
+    }
+    if (res.hasIncompleteLossData) {
+      warnings.push({
+        level: 'warn',
+        text: `数据不完整：当前工况适用的 ${res.missingAppliedParams.join(' / ')} 在器件规格书中缺失（已按 0 W 计入，区别于已知为 0），总功耗可能低估。`,
+      });
+    }
+    if (res.max.kTempDerived) {
+      warnings.push({
+        level: 'warn',
+        text: '规格书未提供 Rds(on) 温度归一化曲线，当前按经验兜底公式 (1.0045^(Tj-25)) 推算，建议在器件库补录。',
+      });
+    }
+  }
+
+  const maxTotalValid = Boolean(res.max && Number.isFinite(res.max.pPwmTotal) && res.max.pPwmTotal > 1e-9);
+
+  return (
+    <div className="space-y-4 min-w-0">
+      {isDirty && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span>左侧工况参数已修改，当前详评与公式步骤仍为上次计算结果。</span>
+          <button
+            type="button"
+            onClick={onRunCompute}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-accent hover:bg-accent-hover text-accent-fg text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+            <span>开始计算并刷新</span>
+          </button>
+        </div>
+      )}
+
+      {/* 器件切换与基础规格行 */}
+      <section className="bg-elevated border border-line rounded-lg p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label htmlFor="detail_mos_select" className="text-xs font-semibold text-fg-secondary whitespace-nowrap">
+              当前评估 MOSFET：
+            </label>
+            <select
+              id="detail_mos_select"
+              value={activeIdx}
+              onChange={(e) => onSelectActive(parseInt(e.target.value, 10) || 0)}
+              className="rounded-md border border-line-strong bg-elevated px-3 py-1.5 font-mono text-xs font-semibold text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+            >
+              {devices.map((d, i) => (
+                <option key={d.meta.part_number + i} value={i}>
+                  {d.meta.part_number} ({d.meta.manufacturer || '—'} · {d.meta.vds_max_V}V)
+                </option>
+              ))}
+            </select>
+
+            <a
+              href="#formula_audit_section"
+              className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:text-accent-hover hover:underline whitespace-nowrap"
+            >
+              <Calculator className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>查看计算公式与分步校核</span>
+            </a>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted font-mono tabular-nums">
+            <span>封装 {mos.meta.package || '—'}</span>
+            <span aria-hidden="true">·</span>
+            <span>Vds_max {mos.meta.vds_max_V}V</span>
+            <span aria-hidden="true">·</span>
+            <span>Id_25°C {mos.meta.id_max_25C_A ?? '—'}A</span>
+            <span aria-hidden="true">·</span>
+            <span>综合判定 <VerdictText status={res.overallVerdict} compact /></span>
+          </div>
+        </div>
+
+        {/* WCCA L1/L2 开关波形推送至示波器主页 */}
+        <WavePushPanel
+          key={JSON.stringify([draftCfg.topology, draftCfg.dynoModulation])}
+          device={mos}
+          cfg={draftCfg}
+          dirty={isDirty}
+          onCompute={onRunCompute}
+          onPushWavePacket={onPushWavePacket}
+        />
+      </section>
+
+      {/* WCCA 告警条 */}
+      {warnings.length > 0 && (
+        <div className="space-y-2" role="status">
+          {warnings.map((w, idx) => (
+            <div
+              key={idx}
+              className={`rounded-md border px-3.5 py-2.5 text-xs leading-relaxed ${
+                w.level === 'err'
+                  ? 'border-rose-300 dark:border-rose-700/60 bg-rose-50 dark:bg-rose-950/35 text-rose-900 dark:text-rose-200'
+                  : 'border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 text-amber-900 dark:text-amber-200'
+              }`}
+            >
+              <span className="font-semibold mr-1.5">
+                {w.level === 'err' ? '✕ 严重越界：' : '▲ 工程预警：'}
+              </span>
+              {w.text}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {res.error || !res.min || !res.typ || !res.max || !res.st || !res.derating ? null : (
+        <>
+          {res.typ.rl && (
+            <section className="bg-elevated border border-line rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-fg">RL 周期稳态 · 整路负载电流</h2>
+                <span className="font-mono text-xs text-accent">
+                  R {cfg.loadRMilliohm} mΩ · L {cfg.loadLUh} µH · {cfg.fswKhz} kHz
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full whitespace-nowrap text-xs text-right tabular-nums">
+                  <thead className="bg-panel border-b border-line text-fg-secondary">
+                    <tr>
+                      {['工况', '指令 D', '谷值 A', '平均 A', '峰值 A', '纹波 p-p A', 'RMS A', '状态'].map((h) => (
+                        <th className="px-3 py-2 font-medium" key={h}>
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line font-mono">
+                    {[res.min, res.typ, res.max].map((ch) => {
+                      const rl = ch.rl!;
+                      return (
+                        <tr
+                          className={
+                            ch.channel === 'typ'
+                              ? 'bg-accent/10 font-semibold text-fg'
+                              : 'text-fg-secondary'
+                          }
+                          key={ch.channel}
+                        >
+                          <td className="px-3 py-2 capitalize">{ch.channel}</td>
+                          <td className="px-3">{ch.dutyUsedPct.toFixed(2)}%</td>
+                          {[rl.valleyA, rl.averageA, rl.peakA, rl.peakA - rl.valleyA, rl.rmsA].map((v, i) => (
+                            <td className="px-3" key={i}>
+                              {fmtNum(v, 3)}
+                            </td>
+                          ))}
+                          <td className="px-3 font-sans">
+                            {ch.pwmTimingStatus === 'FAIL'
+                              ? '时序无效'
+                              : !ch.hasPwmEdges
+                                ? '静态'
+                                : rl.idleS > 0
+                                  ? '断续'
+                                  : '连续'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p className="px-4 py-2 text-[11.5px] text-fg-muted border-t border-line bg-panel/60">
+                按理想 PWM 窗口求解，R、L 固定。开通取谷值，关断取峰值。并联按整路电流分摊，100% 直通按同一负载重新求流。Min / Max 按损耗选择占空比。
+              </p>
+            </section>
+          )}
+          {/* 3 核心功耗 KPI 卡片（Min / Typ / Max 全三值展示） */}
+          <section className="bg-elevated border border-line rounded-lg p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+              <h2 className="text-sm font-semibold text-fg">
+                核心功耗三值边界：Min / Typ / Max（单管{cfg.parallelCount > 1 ? ` · 共 ${cfg.parallelCount} 颗并联` : ''}）
+              </h2>
+              <span className="text-xs font-mono text-fg-muted tabular-nums">
+                FOM(Rds×Qg) = {fmtNum(res.fomQg, 1)} mΩ·nC
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="rounded-md border border-line bg-well/75 p-3.5">
+                <div className="text-[11.5px] text-fg-muted">单管 PWM 稳态总功耗 (Min / Typ / Max)</div>
+                <div className="mt-1 font-mono text-base xl:text-lg font-bold tabular-nums text-fg">
+                  <span className="text-emerald-700 dark:text-emerald-400">{fmtNum(res.min.pPwmTotal, 2)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span>{fmtNum(res.typ.pPwmTotal, 2)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span className="text-rose-700 dark:text-rose-400">{fmtNum(res.max.pPwmTotal, 2)}</span>
+                  <span className="text-xs font-normal text-fg-muted ml-1">W</span>
+                </div>
+                <div className="mt-1 text-[11px] text-fg-muted font-mono tabular-nums">
+                  {res.max.feasibleMaxPowerW !== null && !Number.isFinite(res.max.pPwmTotal)
+                    ? `可行工况最大 ${fmtNum(res.max.feasibleMaxPowerW, 3)} W (@D=${fmtNum(res.max.feasibleMaxDutyPct, 1)}%)`
+                    : cfg.parallelCount > 1
+                      ? `并联标称整路 Max ${fmtNum(res.max.pPwmCluster, 2)} W（单管含 ×${cfg.parallelImbalance} 偏流）`
+                      : `Tj ${cfg.tj.min}/${cfg.tj.typ}/${cfg.tj.max}°C · I ${cfg.iload.min}/${cfg.iload.typ}/${cfg.iload.max}A`}
+                </div>
+              </div>
+
+              <div className="rounded-md border border-line bg-well/75 p-3.5">
+                <div className="text-[11.5px] text-fg-muted">单管 100% 直通/常通功耗 (Min / Typ / Max)</div>
+                <div className="mt-1 font-mono text-base xl:text-lg font-bold tabular-nums text-fg">
+                  <span className="text-emerald-700 dark:text-emerald-400">{fmtNum(res.min.pBypass, 2)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span>{fmtNum(res.typ.pBypass, 2)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span className="text-rose-700 dark:text-rose-400">{fmtNum(res.max.pBypass, 2)}</span>
+                  <span className="text-xs font-normal text-fg-muted ml-1">W</span>
+                </div>
+                <div className="mt-1 text-[11px] text-fg-muted font-mono tabular-nums">
+                  {cfg.parallelCount > 1
+                    ? `并联标称整路直通 Max ${fmtNum(res.max.pBypassCluster, 2)} W · D=100%, fsw=0`
+                    : 'D=100%, fsw=0, 纯 I²·Rds(on) 导通发热'}
+                </div>
+              </div>
+
+              <div className="rounded-md border border-line bg-well/75 p-3.5">
+                <div className="text-[11.5px] text-fg-muted">预驱总栅极驱动功耗 (Min / Typ / Max)</div>
+                <div className="mt-1 font-mono text-base xl:text-lg font-bold tabular-nums text-fg">
+                  <span className="text-fg-secondary">{fmtNum(res.min.pGateCluster, 3)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span>{fmtNum(res.typ.pGateCluster, 3)}</span>
+                  <span className="text-fg-muted mx-1">/</span>
+                  <span>{fmtNum(res.max.pGateCluster, 3)}</span>
+                  <span className="text-xs font-normal text-fg-muted ml-1">W</span>
+                </div>
+                <div className="mt-1 text-[11px] text-fg-muted">
+                  {cfg.driveMode === 'CC'
+                    ? 'Qg·Vgs·f 估算，不含 VCP 供电损耗'
+                    : '用于评估预驱 IC 供电与温升（非 MOS 结内全额）'}
+                </div>
+              </div>
+            </div>
+
+            {/* 堆叠占比条 */}
+            <div>
+              <div className="text-xs font-medium text-fg-secondary mb-1.5">
+                PWM 稳态 Max 损耗分项占比
+              </div>
+              {maxTotalValid ? (
+                <>
+                  <div className="flex h-5 rounded-xs overflow-hidden bg-well border border-line">
+                    {SEGMENTS.map((seg) => {
+                      const val = res.max!.parts[seg.key];
+                      const pct = Number.isFinite(val)
+                        ? (val / Math.max(1e-9, res.max!.pPwmTotal)) * 100
+                        : 0;
+                      if (pct <= 0.1) return null;
+                      return (
+                        <div
+                          key={seg.key}
+                          style={{ width: `${pct.toFixed(2)}%`, backgroundColor: seg.color }}
+                          title={`${seg.label}: ${fmtNum(val, 3)} W (${pct.toFixed(1)}%)`}
+                          className="h-full"
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11.5px] text-fg-secondary">
+                    {SEGMENTS.map((seg) => {
+                      const val = res.max!.parts[seg.key];
+                      const pct = Number.isFinite(val)
+                        ? (val / Math.max(1e-9, res.max!.pPwmTotal)) * 100
+                        : 0;
+                      return (
+                        <span key={seg.key} className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                          <span
+                            className="w-2.5 h-2.5 rounded-xs inline-block"
+                            style={{ backgroundColor: seg.color }}
+                            aria-hidden="true"
+                          />
+                          <span className="font-sans">{seg.label}</span>
+                          <span className="text-fg-muted">{pct.toFixed(1)}%</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-md border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/35 px-3 py-2 text-xs text-rose-800 dark:text-rose-300">
+                  Max 通道 PWM 总功耗无效（N/A）：{res.max.pwmTimingMessage}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 功耗分项明细表（含 Min / Typ / Max 三通道与 P_sw 电压沿/电流沿拆项） */}
+          <section className="bg-elevated border border-line rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-fg">
+                功耗分项与关键中间量明细（单管基准 · Min / Typ / Max）
+              </h2>
+              <span className="text-[11px] text-fg-muted">
+                P_sw 已拆分米勒电压沿与电流沿及对应切换时间，便于与手算 tr / tf 逐项对照
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="bg-panel border-b border-line text-fg-secondary">
+                    <th className="py-2 px-3 text-left font-semibold whitespace-nowrap">损耗分量 / 关键中间量</th>
+                    <th className="py-2 px-2.5 text-right font-semibold whitespace-nowrap">PWM Min</th>
+                    <th className="py-2 px-2.5 text-right font-semibold whitespace-nowrap">PWM Typ</th>
+                    <th className="py-2 px-2.5 text-right font-semibold whitespace-nowrap">PWM Max (WCCA)</th>
+                    <th className="py-2 px-2.5 text-right font-semibold whitespace-nowrap">Max 占比</th>
+                    <th className="py-2 px-2.5 text-right font-semibold whitespace-nowrap">对应时间 / 直通参考</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line font-mono tabular-nums">
+                  {(
+                    [
+                      {
+                        label: '导通损耗 P_cond (W)',
+                        vMin: res.min.parts.pCond,
+                        vTyp: res.typ.parts.pCond,
+                        vMax: res.max.parts.pCond,
+                        vRef: `直通 ${fmtNum(res.min.pBypass, 2)} / ${fmtNum(res.typ.pBypass, 2)} / ${fmtNum(res.max.pBypass, 2)}`,
+                      },
+                      {
+                        label: '开关交叠损耗合计 P_sw (W)',
+                        vMin: res.min.parts.pSw,
+                        vTyp: res.typ.parts.pSw,
+                        vMax: res.max.parts.pSw,
+                        vRef: `t_on/t_off ${fmtNum(res.max.tOnNs, 1)}/${fmtNum(res.max.tOffNs, 1)} ns`,
+                      },
+                      {
+                        label: '├─ 米勒电压沿损耗 P_sw,V (W)',
+                        vMin: res.min.parts.pSwVoltage,
+                        vTyp: res.typ.parts.pSwVoltage,
+                        vMax: res.max.parts.pSwVoltage,
+                        vRef: `t_fv/t_rv ${fmtNum(res.max.tFvNs, 1)}/${fmtNum(res.max.tRvNs, 1)} ns`,
+                        isSub: true,
+                      },
+                      {
+                        label: '└─ 电流切换沿损耗 P_sw,I (W)',
+                        vMin: res.min.parts.pSwCurrent,
+                        vTyp: res.typ.parts.pSwCurrent,
+                        vMax: res.max.parts.pSwCurrent,
+                        vRef: `t_ri/t_fi ${fmtNum(res.max.tRiNs, 1)}/${fmtNum(res.max.tFiNs, 1)} ns`,
+                        isSub: true,
+                      },
+                      {
+                        label: '死区体二极管损耗 P_dead (W)',
+                        vMin: res.min.parts.pDead,
+                        vTyp: res.typ.parts.pDead,
+                        vMax: res.max.parts.pDead,
+                        vRef: `D_dead(Max) ${fmtNum(res.max.deadDutyPct, 2)}%`,
+                      },
+                      {
+                        label: '反向恢复损耗 P_rr (W)',
+                        vMin: res.min.parts.pRr,
+                        vTyp: res.typ.parts.pRr,
+                        vMax: res.max.parts.pRr,
+                        vRef: res.max.missingAppliedParams.includes('Qrr') ? '缺失未计入' : '0 (直通)',
+                        warnBadge: res.max.missingAppliedParams.includes('Qrr') ? 'Qrr 缺失未计入' : undefined,
+                      },
+                      {
+                        label: '输出电容损耗 P_oss (W)',
+                        vMin: res.min.parts.pOss,
+                        vTyp: res.typ.parts.pOss,
+                        vMax: res.max.parts.pOss,
+                        vRef: res.max.missingAppliedParams.includes('Qoss') ? '缺失未计入' : '0 (直通)',
+                        warnBadge: res.max.missingAppliedParams.includes('Qoss') ? 'Qoss 缺失未计入' : undefined,
+                      },
+                      {
+                        label: '管内栅极损耗 P_gate_mos (W)',
+                        vMin: res.min.parts.pGateMos,
+                        vTyp: res.typ.parts.pGateMos,
+                        vMax: res.max.parts.pGateMos,
+                        vRef: '0 (直通)',
+                      },
+                      {
+                        label: '单管总发热功耗 P_total (W)',
+                        vMin: res.min.pPwmTotal,
+                        vTyp: res.typ.pPwmTotal,
+                        vMax: res.max.pPwmTotal,
+                        vRef: `直通 ${fmtNum(res.min.pBypass, 2)} / ${fmtNum(res.typ.pBypass, 2)} / ${fmtNum(res.max.pBypass, 2)}`,
+                        isTotal: true,
+                      },
+                      {
+                        label: '等效 Rds(on)(Vgs,Tj) (mΩ)',
+                        vMin: res.min.rdsOhm * 1000,
+                        vTyp: res.typ.rdsOhm * 1000,
+                        vMax: res.max.rdsOhm * 1000,
+                        vRef: `25°C归算 ${fmtNum(res.max.rds25mOhm, 2)} mΩ`,
+                        isMeta: true,
+                      },
+                      {
+                        label: '四段切换时间 t_ri / t_fv / t_rv / t_fi (ns)',
+                        vMin: `${fmtNum(res.min.tRiNs, 1)} / ${fmtNum(res.min.tFvNs, 1)} / ${fmtNum(res.min.tRvNs, 1)} / ${fmtNum(res.min.tFiNs, 1)}`,
+                        vTyp: `${fmtNum(res.typ.tRiNs, 1)} / ${fmtNum(res.typ.tFvNs, 1)} / ${fmtNum(res.typ.tRvNs, 1)} / ${fmtNum(res.typ.tFiNs, 1)}`,
+                        vMax: `${fmtNum(res.max.tRiNs, 1)} / ${fmtNum(res.max.tFvNs, 1)} / ${fmtNum(res.max.tRvNs, 1)} / ${fmtNum(res.max.tFiNs, 1)}`,
+                        vRef: '对照手算 tr / tf',
+                        isMeta: true,
+                      },
+                      {
+                        label: '栅极延时 td_on / td_off (ns)',
+                        vMin: `${fmtNum(res.min.tDelayOnNs, 1)} / ${fmtNum(res.min.tDelayOffNs, 1)}`,
+                        vTyp: `${fmtNum(res.typ.tDelayOnNs, 1)} / ${fmtNum(res.typ.tDelayOffNs, 1)}`,
+                        vMax: `${fmtNum(res.max.tDelayOnNs, 1)} / ${fmtNum(res.max.tDelayOffNs, 1)}`,
+                        vRef: '计入脉宽时间预算',
+                        isMeta: true,
+                      },
+                      {
+                        label: '米勒平台 Ig_on / Ig_off (mA)',
+                        vMin: `${(res.min.gd.iOnEff * 1000).toFixed(2)} / ${(res.min.gd.iOffEff * 1000).toFixed(2)}`,
+                        vTyp: `${(res.typ.gd.iOnEff * 1000).toFixed(2)} / ${(res.typ.gd.iOffEff * 1000).toFixed(2)}`,
+                        vMax: `${(res.max.gd.iOnEff * 1000).toFixed(2)} / ${(res.max.gd.iOffEff * 1000).toFixed(2)}`,
+                        vRef: '米勒平台有效电流',
+                        isMeta: true,
+                      },
+                      {
+                        label: '关断等效电流 延时 / Id 下降 (mA)',
+                        vMin: formatOffCurrents(res.min.gd),
+                        vTyp: formatOffCurrents(res.typ.gd),
+                        vMax: formatOffCurrents(res.max.gd),
+                        vRef: '按分段电荷与时间折算',
+                        isMeta: true,
+                      },
+                    ] as {
+                      label: string;
+                      vMin: number | string;
+                      vTyp: number | string;
+                      vMax: number | string;
+                      vRef: string;
+                      isTotal?: boolean;
+                      isMeta?: boolean;
+                      isSub?: boolean;
+                      warnBadge?: string;
+                    }[]
+                  ).map((row, idx) => {
+                    const tot = res.max!.pPwmTotal;
+                    const pct =
+                      !row.isMeta &&
+                      typeof row.vMax === 'number' &&
+                      Number.isFinite(row.vMax) &&
+                      Number.isFinite(tot) &&
+                      tot > 1e-9
+                        ? `${((row.vMax / tot) * 100).toFixed(1)}%`
+                        : '—';
+                    return (
+                      <tr
+                        key={idx}
+                        className={
+                          row.isTotal
+                            ? 'bg-panel font-semibold text-fg'
+                            : row.isSub
+                              ? 'bg-orange-50/40 dark:bg-orange-950/25 text-fg-secondary'
+                              : row.warnBadge
+                                ? 'bg-amber-50 dark:bg-amber-950/35/80 dark:bg-amber-950/30 text-fg'
+                                : 'text-fg'
+                        }
+                      >
+                        <td className={`py-2 px-3 text-left font-sans ${row.isSub ? 'pl-6 text-[11.5px] text-fg-secondary' : ''}`}>
+                          <span>{row.label}</span>
+                          {row.warnBadge && (
+                            <span className="ml-1.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300 bg-amber-100 dark:bg-amber-900/45 border border-amber-300 dark:border-amber-700/60 px-1.5 py-0.5 rounded-xs">
+                              {row.warnBadge}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 text-right text-emerald-800 dark:text-emerald-300">
+                          {typeof row.vMin === 'number' ? fmtNum(row.vMin, 3) : row.vMin}
+                        </td>
+                        <td className="py-2 px-2.5 text-right">
+                          {typeof row.vTyp === 'number' ? fmtNum(row.vTyp, 3) : row.vTyp}
+                        </td>
+                        <td className={`py-2 px-2.5 text-right ${row.isTotal ? 'text-rose-700 dark:text-rose-400' : ''}`}>
+                          {typeof row.vMax === 'number' ? fmtNum(row.vMax, 3) : row.vMax}
+                        </td>
+                        <td className="py-2 px-2.5 text-right text-fg-muted">{pct}</td>
+                        <td className="py-2 px-2.5 text-right text-fg-secondary text-[11px]">{row.vRef}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="px-4 py-2.5 bg-panel border-t border-line text-xs text-fg-secondary font-mono">
+              {cfg.driveMode === 'CC'
+                ? `Max · VCP 恒流充电 ${fmtNum(res.max.gd.iOnEff * 1000, 2)} mA · 放电 Rg = ${fmtNum(res.max.gd.rTotOff, 3)} Ω，Vgs 低于 ${fmtNum((res.max.gd.sinkLimitA ?? 0) * res.max.gd.rTotOff, 3)} V 后按 Vgs/Rg 放电 · 平台 ${fmtNum(res.max.gd.iOffEff * 1000, 2)} mA（${res.max.gd.clampedOff ? '电阻限流' : '恒流'}）`
+                : `电阻驱动总环路阻值 (Max通道)：Rtot_on = ${res.max.gd.rTotOn.toFixed(2)} Ω · Rtot_off = ${res.max.gd.rTotOff.toFixed(2)} Ω`}
+            </div>
+          </section>
+
+          {/* 桥臂直通 WCCA 安全校验 + 车规耐压降额校验 + PWM 脉宽可行性校验 */}
+          <section className="bg-elevated border border-line rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-line flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-fg">
+                桥臂上下管直通 WCCA、PWM 脉宽时序与车规 12V 安全边界校验
+              </h2>
+              <VerdictText status={res.overallVerdict} />
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="bg-panel border-b border-line text-fg-secondary">
+                    <th className="py-2 px-3 text-left font-semibold">校验项目</th>
+                    <th className="py-2 px-3 text-right font-semibold">最劣计算值</th>
+                    <th className="py-2 px-3 text-right font-semibold">安全边界 / 阈值</th>
+                    <th className="py-2 px-3 text-right font-semibold">裕量 Margin</th>
+                    <th className="py-2 px-3 text-center font-semibold">结论</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  <tr>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-fg">1. 车规 12V 稳态耐压降额校验</div>
+                      <div className="text-[11px] text-fg-muted">
+                        稳态 Vbus_max ({cfg.vbus.max}V) 对比 {(cfg.vdsDeratingFactor * 100).toFixed(0)}% × Vds_max ({mos.meta.vds_max_V}V)
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{cfg.vbus.max.toFixed(1)} V</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      ≤ {res.derating.vdsAllowedV.toFixed(1)} V
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
+                      {(res.derating.vdsAllowedV - cfg.vbus.max).toFixed(1)} V
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <VerdictText status={res.derating.vdsStatus} compact />
+                    </td>
+                  </tr>
+
+                  <tr>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-fg">2. 栅极驱动过驱裕量校验</div>
+                      <div className="text-[11px] text-fg-muted">
+                        WCCA 最低 Vgs_min ({cfg.vgs.min}V) 对比最劣米勒平台 Vpl_max（防欠驱进入线性区）
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      Vgs_min = {res.max.gd.vgsEff.toFixed(2)} V
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      Vpl_max = {res.max.gd.vplCheck.toFixed(2)} V
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
+                      {(res.max.gd.vgsEff - res.max.gd.vplCheck).toFixed(2)} V
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <VerdictText status={res.derating.vgsStatus} compact />
+                    </td>
+                  </tr>
+
+                  <tr>
+                    <td className="py-2.5 px-3">
+                      <div className="font-semibold text-fg">3. PWM 有效脉宽与开关时序可行性校验</div>
+                      <div className="text-[11px] text-fg-muted">
+                        {res.derating.pwmTimingMessage}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {res.max.hasPwmEdges
+                        ? `${fmtNum(res.max.tOnBudgetNs / 1000, 2)} / ${fmtNum(res.max.tOffBudgetNs / 1000, 2)} µs`
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                      {res.max.hasPwmEdges
+                        ? `窗 ${fmtNum(res.max.onWindowNs / 1000, 2)} / ${fmtNum(res.max.offWindowNs / 1000, 2)} µs`
+                        : '静态/无开关沿'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
+                      {res.max.hasPwmEdges && Number.isFinite(res.max.tOnBudgetNs) && Number.isFinite(res.max.tOffBudgetNs)
+                        ? (() => {
+                            const mNs = Math.min(
+                              res.max.onWindowNs - res.max.tOnBudgetNs,
+                              res.max.offWindowNs - res.max.tOffBudgetNs,
+                            );
+                            if (res.derating.pwmTimingStatus === 'FAIL' && mNs >= 0) {
+                              const isShootThroughFail = res.derating.pwmTimingMessage.includes('硬直通');
+                              return (
+                                <span className="text-rose-700 dark:text-rose-400">
+                                  {isShootThroughFail ? '< 0 µs (硬直通)' : '< 0 µs (含窄脉宽)'}
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className={mNs < 0 ? 'text-rose-700 dark:text-rose-400' : ''}>
+                                {fmtNum(mNs / 1000, 2)} µs
+                              </span>
+                            );
+                          })()
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <VerdictText status={res.derating.pwmTimingStatus} compact />
+                    </td>
+                  </tr>
+
+                  {res.st.applicable ? (
+                    <>
+                      <tr>
+                        <td className="py-2.5 px-3">
+                          <div className="font-semibold text-fg">4. 时序硬直通校验（电荷法修正 td_off）</div>
+                          <div className="text-[11px] text-fg-muted font-mono">
+                            td_off_calc={fmtNum(res.st.tdOffCalcNs, 1)}ns → t_off_max={fmtNum(res.st.tOffMaxNs, 1)}ns, t_on_min={fmtNum(res.st.tOnMinNs, 1)}ns
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          {fmtNum(res.st.tOffMaxNs - res.st.tOnMinNs, 1)} ns
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          t_dead_min = {fmtNum(res.st.tDeadMinNs, 1)} ns
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
+                          {fmtNum(res.st.tMarginNs, 1)} ns
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <VerdictText status={res.st.timingStatus} compact />
+                        </td>
+                      </tr>
+
+                      <tr>
+                        <td className="py-2.5 px-3">
+                          <div className="font-semibold text-fg">5. 米勒 dv/dt 寄生直通校验</div>
+                          <div className="text-[11px] text-fg-muted font-mono">
+                            dv/dt_max={fmtNum(res.st.dvdtMaxVns, 2)} V/ns · R_pull_max={fmtNum(res.st.rPullMax, 2)} Ω
+                            {res.st.millerCapRatio !== null ? ` · Crss/Ciss=${(res.st.millerCapRatio * 100).toFixed(1)}%` : ''}
+                            {res.st.millerNote ? ` · ${res.st.millerNote}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          V_miller = {fmtNum(res.st.vMiller, 3)} V
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          V_th({cfg.tj.max}°C) = {fmtNum(res.st.vThWorst, 3)} V
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums">
+                          {fmtNum(res.st.vMargin, 3)} V
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <VerdictText status={res.st.millerStatus} compact />
+                        </td>
+                      </tr>
+                    </>
+                  ) : (
+                    <tr>
+                      <td colSpan={5} className="py-3 px-3 text-fg-muted">
+                        {res.st.note}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* 完整公式与分步代入校核区 */}
+          <FormulaAuditSection mos={mos} cfg={cfg} res={res} />
+        </>
+      )}
+    </div>
+  );
+}
+
+===== END FILE src/components/mosSelector/WccaDetailTab.tsx =====
+
+===== BEGIN FILE src/integration/dynoToMosBridge.ts =====
+import {localDutyPct} from '../shared/modulation';
+/**
+ * Pure Cross-Workspace Bridge: FOC DynoLab -> MOS Selector
+ *
+ * Strictly enforces WAVE-Design-v1.1 Section 06 Rule #1 & Section 07 Test 4:
+ * - Rotating sinusoidal FOC (dq peak convention):
+ *     I_phase_peak = sqrt(Id^2 + Iq^2)
+ *     I_phase_RMS  = I_phase_peak / sqrt(2)
+ *   Example: Id = 0 A, Iq = 100 A -> I_phase_RMS = 70.7107 A (never 100 A!).
+ * - Locked-rotor / Stall (fe ≈ 0 Hz):
+ *     Three phases are fixed DC currents (worst phase carries Ia = Iq, Ib = Ic = -Iq/2).
+ *     Uses max single-phase steady current |I_phase_worst| and emits an explicit stall warning.
+ * - Never silently overwrites OperatingConfig; returns an immutable preview + diff rows.
+ */
+
+import {
+  THERMAL_CONTRACTS_SCHEMA_VERSION,
+  type DynoOperatingPointSnapshot,
+} from '../contracts/thermalContracts';
+import type { BoundedParam, OperatingConfig } from '../modules/mosSelector/types';
+
+export interface DynoOperatingPointInput {
+  label?: string;
+  vBusV: number;
+  idPeakA?: number;
+  iqPeakA: number;
+  isStall: boolean;
+  rpm: number;
+  feHz: number;
+  electricalAngleDeg?: number;
+  modulationMode?: 'SVPWM' | 'DPWM1';
+  modDepthM: number;
+  normalizedDepth?: number;
+  phiCmdDeg: number;
+  fswKhz: number;
+  tDeadNs: number;
+  tAmbC: number;
+  torqueNm?: number;
+  mechanicalPowerW?: number;
+  notes?: string;
+}
+
+export interface MosConfigPreviewDiffRow {
+  field: string;
+  label: string;
+  unit: string;
+  beforeText: string;
+  afterText: string;
+  changed: boolean;
+  note?: string;
+}
+
+export interface DynoToMosPreviewResult {
+  nextCfg: OperatingConfig;
+  diffRows: MosConfigPreviewDiffRow[];
+  warnings: string[];
+}
+
+function roundTo(val: number, digits = 4): number {
+  const f = Math.pow(10, digits);
+  return Math.round(val * f) / f;
+}
+
+function computeBoundedFromTyp(current: BoundedParam, nextTyp: number, minFloor = 0): BoundedParam {
+  const safeTyp = Math.max(minFloor, Number.isFinite(nextTyp) ? nextTyp : current.typ);
+  if (current.autoFromTol) {
+    const tol = Math.max(0, current.tolPct);
+    return {
+      ...current,
+      typ: roundTo(safeTyp, 3),
+      min: roundTo(Math.max(minFloor, safeTyp * (1 - tol / 100)), 3),
+      max: roundTo(safeTyp * (1 + tol / 100), 3),
+    };
+  }
+  // Manual mode: keep user's relative spread ratio around typ safely clamped
+  const prevTyp = Math.abs(current.typ) > 1e-9 ? current.typ : safeTyp || 1;
+  const loRatio = Math.min(1, Math.max(0, current.min / prevTyp));
+  const hiRatio = Math.max(1, current.max / prevTyp);
+  return {
+    ...current,
+    typ: roundTo(safeTyp, 3),
+    min: roundTo(Math.max(minFloor, safeTyp * loRatio), 3),
+    max: roundTo(Math.max(safeTyp, safeTyp * hiRatio), 3),
+  };
+}
+
+/**
+ * Computes exact phase current RMS & stall phase breakdown from FOC dq peak values.
+ */
+export function buildOperatingPointSnapshotFromDyno(
+  input: DynoOperatingPointInput,
+): DynoOperatingPointSnapshot {
+  const idPeakA = Number.isFinite(input.idPeakA) ? Number(input.idPeakA) : 0;
+  const iqPeakA = Number.isFinite(input.iqPeakA) ? Number(input.iqPeakA) : 0;
+  const iPhasePeakA = Math.hypot(idPeakA, iqPeakA);
+  const warnings: string[] = [];
+
+  let iPhaseRmsA: number;
+  let stallPhaseCurrentsA: { ia: number; ib: number; ic: number } | undefined;
+
+  if (input.isStall) {
+    // Locked-rotor (0 RPM / fe ≈ 0): electrical angle is stationary.
+    // Default worst-case alignment puts full magnitude on Phase A (Ia = Iq, Ib = Ic = -Iq/2)
+    // unless a specific electrical angle is supplied.
+    if (Number.isFinite(input.electricalAngleDeg)) {
+      const th = (Number(input.electricalAngleDeg) * Math.PI) / 180;
+      const twoPi3 = (2 * Math.PI) / 3;
+      const ia = iPhasePeakA * Math.cos(th);
+      const ib = iPhasePeakA * Math.cos(th - twoPi3);
+      const ic = iPhasePeakA * Math.cos(th + twoPi3);
+      stallPhaseCurrentsA = {
+        ia: roundTo(ia, 4),
+        ib: roundTo(ib, 4),
+        ic: roundTo(ic, 4),
+      };
+      iPhaseRmsA = Math.max(Math.abs(ia), Math.abs(ib), Math.abs(ic));
+    } else {
+      stallPhaseCurrentsA = {
+        ia: roundTo(iPhasePeakA, 4),
+        ib: roundTo(-0.5 * iPhasePeakA, 4),
+        ic: roundTo(-0.5 * iPhasePeakA, 4),
+      };
+      iPhaseRmsA = iPhasePeakA;
+    }
+    warnings.push(
+      `堵转工况 (fe=${input.feHz.toFixed(2)} Hz)：三相不再正弦旋转，按最劣单相直流电流 ${iPhaseRmsA.toFixed(2)} A（Ia=${stallPhaseCurrentsA.ia.toFixed(2)} A, Ib=${stallPhaseCurrentsA.ib.toFixed(2)} A, Ic=${stallPhaseCurrentsA.ic.toFixed(2)} A）导入，请注意单相热偏置！`,
+    );
+  } else {
+    // Strict sinusoidal rotating RMS: sqrt(Id^2 + Iq^2) / sqrt(2)
+    iPhaseRmsA = iPhasePeakA / Math.SQRT2;
+  }
+
+  const vBusV = Math.max(0.1, Number.isFinite(input.vBusV) ? input.vBusV : 12);
+  const fswKhz = Math.max(0.5, Number.isFinite(input.fswKhz) ? input.fswKhz : 20);
+  const tDeadNs = Math.max(0, Number.isFinite(input.tDeadNs) ? input.tDeadNs : 500);
+  const tAmbC = Number.isFinite(input.tAmbC) ? input.tAmbC : 25;
+  const modulationMode = input.modulationMode === 'DPWM1' ? 'DPWM1' : 'SVPWM';
+  const modDepthM = Number.isFinite(input.modDepthM) ? input.modDepthM : 0;
+  const phiCmdDeg = Number.isFinite(input.phiCmdDeg) ? input.phiCmdDeg : 0;
+
+  const fingerprint = [
+    vBusV.toFixed(3),
+    idPeakA.toFixed(3),
+    iqPeakA.toFixed(3),
+    input.isStall ? 'STALL' : 'ROT',
+    input.rpm.toFixed(1),
+    fswKhz.toFixed(2),
+    tDeadNs.toFixed(1),
+    tAmbC.toFixed(1),
+    modulationMode, modDepthM, input.normalizedDepth, input.feHz, phiCmdDeg, input.electricalAngleDeg ?? 'worst',
+  ].join('|');
+
+  const label =
+    input.label ||
+    (input.isStall
+      ? `测功台堵转 ${vBusV.toFixed(1)}V · I_worst=${iPhaseRmsA.toFixed(1)}A`
+      : `测功台 ${input.rpm.toFixed(0)}rpm · ${vBusV.toFixed(1)}V · I_rms=${iPhaseRmsA.toFixed(1)}A`);
+
+  return {
+    id: `dyno_op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    schemaVersion: THERMAL_CONTRACTS_SCHEMA_VERSION,
+    revision: 1,
+    createdAtIso: new Date().toISOString(),
+    source: 'FocDynoLab',
+    fingerprint,
+    label,
+    vBusV: roundTo(vBusV, 4),
+    idPeakA: roundTo(idPeakA, 4),
+    iqPeakA: roundTo(iqPeakA, 4),
+    iPhasePeakA: roundTo(iPhasePeakA, 4),
+    iPhaseRmsA: roundTo(iPhaseRmsA, 4),
+    isStall: input.isStall,
+    rpm: roundTo(input.rpm, 2),
+    feHz: roundTo(input.feHz, 3),
+    electricalAngleDeg: input.electricalAngleDeg,
+    modulationMode,
+    modDepthM: roundTo(modDepthM, 4),
+    normalizedDepth: input.normalizedDepth,
+    phiCmdDeg: roundTo(phiCmdDeg, 2),
+    fswKhz: roundTo(fswKhz, 3),
+    tDeadNs: roundTo(tDeadNs, 2),
+    tAmbC: roundTo(tAmbC, 2),
+    torqueNm: input.torqueNm,
+    mechanicalPowerW: input.mechanicalPowerW,
+    stallPhaseCurrentsA,
+    warnings,
+    notes: input.notes,
+  };
+}
+
+/**
+ * Generates a non-mutating preview of applying a DynoLab OperatingPointSnapshot
+ * onto the MOS Selector OperatingConfig.
+ *
+ * Per WAVE-Design-v1.1 Section 04/06:
+ * - Actual solved/measured operating values enter the `Typ` corner.
+ * - `Min` / `Max` keep the user's tolerance band so WCCA envelope remains intact.
+ * - Rotating FOC targets `THREE_PHASE_SVPWM` with I_phase_RMS; stall warns about single-phase DC bias.
+ */
+export function previewDynoOperatingPointForMosConfig(
+  snapshot: DynoOperatingPointSnapshot,
+  currentCfg: OperatingConfig,
+): DynoToMosPreviewResult {
+  const warnings = [...snapshot.warnings];
+  const nextTopology = snapshot.isStall ? 'HALF_BRIDGE_SYNC' : 'THREE_PHASE_SVPWM';
+
+  const nextVbus = computeBoundedFromTyp(currentCfg.vbus, snapshot.vBusV, 0.5);
+  const nextIload = computeBoundedFromTyp(currentCfg.iload, snapshot.iPhaseRmsA, 0.1);
+  const nextTdead = computeBoundedFromTyp(currentCfg.tdeadNs, snapshot.tDeadNs, 0);
+  const nextFswKhz = roundTo(Math.max(0.5, snapshot.fswKhz), 3);
+
+  const modulation = snapshot.normalizedDepth !== undefined && Number.isFinite(snapshot.normalizedDepth)
+    ? {normalizedDepth:snapshot.normalizedDepth, phaseOffsetDeg:snapshot.phiCmdDeg, mode:snapshot.modulationMode,
+        electricalHz: Number.isFinite(snapshot.feHz) ? snapshot.feHz : undefined}
+    : undefined;
+  const targetDutyPct = !snapshot.isStall ? 50 : modulation
+    ? localDutyPct(modulation, snapshot.iqPeakA<0 ? 270 : 90)
+    : Math.min(95, Math.max(5, 50+50*Math.abs(snapshot.modDepthM)));
+  const nextDuty = computeBoundedFromTyp(currentCfg.dutyPct,targetDutyPct,0);
+  nextDuty.max=Math.min(100,nextDuty.max);
+
+  if (snapshot.modulationMode === 'DPWM1') {
+    warnings.push(
+      '测功台采用 DPWM1 调制（有效开关次数约降 1/3）；MOS 选型台 THREE_PHASE_SVPWM 按连续 SVPWM 评估，开关损耗偏保守（安全裕量）。',
+    );
+  }
+  if (snapshot.isStall) {
+    warnings.push(
+      '堵转工况已切换建议拓扑为 HALF_BRIDGE_SYNC（单相最劣支路直流量评估），使用测功台电流，不继承 RL。高边占空比为近似，需按实际桥臂核对。',
+    );
+  }
+
+  const nextCfg: OperatingConfig = {
+    ...currentCfg,
+    topology: nextTopology,
+    ...(snapshot.isStall ? { singleSwitchLoadType: 'INDUCTIVE' as const,
+      bridgeSide: snapshot.iqPeakA<0 ? 'LOW_SIDE' as const : 'HIGH_SIDE' as const } : {}),
+    fswKhz: nextFswKhz,
+    vbus: nextVbus,
+    iload: nextIload,
+    tdeadNs: nextTdead,
+    dutyPct: nextDuty,
+    dynoModulation: snapshot.isStall ? undefined : modulation,
+  };
+
+  const diffRows: MosConfigPreviewDiffRow[] = [
+    {
+      field: 'topology',
+      label: '拓扑模式',
+      unit: '-',
+      beforeText: currentCfg.topology,
+      afterText: nextCfg.topology,
+      changed: currentCfg.topology !== nextCfg.topology,
+      note: snapshot.isStall ? '堵转按单相最劣桥臂评估' : '三相 FOC 旋转工况',
+    },
+    {
+      field: 'vbus',
+      label: '母线电压 Vbus (Typ)',
+      unit: 'V',
+      beforeText: `${currentCfg.vbus.typ.toFixed(2)} [${currentCfg.vbus.min.toFixed(1)}~${currentCfg.vbus.max.toFixed(1)}]`,
+      afterText: `${nextCfg.vbus.typ.toFixed(2)} [${nextCfg.vbus.min.toFixed(1)}~${nextCfg.vbus.max.toFixed(1)}]`,
+      changed: Math.abs(currentCfg.vbus.typ - nextCfg.vbus.typ) > 1e-3,
+      note: '实测/求解工况写入 Typ，保留原容差带',
+    },
+    {
+      field: 'iload',
+      label: snapshot.isStall ? '最劣相电流 I_worst (Typ)' : '相电流有效值 I_rms (Typ)',
+      unit: 'A',
+      beforeText: `${currentCfg.iload.typ.toFixed(2)} [${currentCfg.iload.min.toFixed(1)}~${currentCfg.iload.max.toFixed(1)}]`,
+      afterText: `${nextCfg.iload.typ.toFixed(2)} [${nextCfg.iload.min.toFixed(1)}~${nextCfg.iload.max.toFixed(1)}]`,
+      changed: Math.abs(currentCfg.iload.typ - nextCfg.iload.typ) > 1e-3,
+      note: snapshot.isStall
+        ? `堵转 Ia=${snapshot.stallPhaseCurrentsA?.ia.toFixed(2) ?? snapshot.iPhaseRmsA.toFixed(2)} A`
+        : `由 Id=${snapshot.idPeakA.toFixed(2)}A, Iq=${snapshot.iqPeakA.toFixed(2)}A 峰值严格换算为 √(Id²+Iq²)/√2`,
+    },
+    {
+      field: 'fswKhz',
+      label: 'PWM 开关频率 Fsw',
+      unit: 'kHz',
+      beforeText: `${currentCfg.fswKhz.toFixed(2)}`,
+      afterText: `${nextCfg.fswKhz.toFixed(2)}`,
+      changed: Math.abs(currentCfg.fswKhz - nextCfg.fswKhz) > 1e-3,
+    },
+    {
+      field: 'tdeadNs',
+      label: '死区时间 t_dead (Typ)',
+      unit: 'ns',
+      beforeText: `${currentCfg.tdeadNs.typ.toFixed(1)}`,
+      afterText: `${nextCfg.tdeadNs.typ.toFixed(1)}`,
+      changed: Math.abs(currentCfg.tdeadNs.typ - nextCfg.tdeadNs.typ) > 1e-2,
+    },
+  ];
+
+  return {
+    nextCfg,
+    diffRows,
+    warnings,
+  };
+}
+
+===== END FILE src/integration/dynoToMosBridge.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/mosWaveform.ts =====
+import {localDutyPct} from '../../shared/modulation';
+import type { EvalChannel, MosfetDevice, OperatingConfig } from './types';
+import { evaluateDevice } from './wccaEngine';
+import { simulate, type WaveInput } from './waveform/engine';
+
+export interface WaveOptions {
+  channel: EvalChannel;
+  model: 'L1' | 'L2';
+  cycles: number;
+  rateHz?: number;
+  angleDeg: number;
+  recovery: boolean;
+}
+
+export const defaultWaveOptions: WaveOptions = {
+  channel: 'typ', model: 'L1', cycles: 5, angleDeg: 90, recovery: false,
+};
+
+function localConfig(cfg: OperatingConfig, { angleDeg }: WaveOptions, lowDuty?: number): OperatingConfig {
+  const fixed = (d: number) => ({ ...cfg.dutyPct, min: d, typ: d, max: d, autoFromTol: false });
+  if (cfg.topology === 'THREE_PHASE_SVPWM') {
+    if (!(angleDeg >= 0 && angleDeg <= 180)) throw new Error('电角度须在正半周 0–180° 之间。');
+    const scale = angleDeg === 180 ? 0 : Math.SQRT2 * Math.sin(angleDeg * Math.PI / 180);
+    const i = cfg.iload;
+    return { ...cfg, topology: 'HALF_BRIDGE_SYNC', singleSwitchLoadType:'INDUCTIVE', bridgeSide: 'HIGH_SIDE',
+      dutyPct: fixed(cfg.dynoModulation ? localDutyPct(cfg.dynoModulation,angleDeg) : 50), iload: { ...i, min: scale*i.min, typ: scale*i.typ, max: scale*i.max } };
+  }
+  // LS corners reverse command duty. Pin the HS commutation reference to that exact point.
+  if (lowDuty !== undefined) return { ...cfg, bridgeSide: 'HIGH_SIDE', dutyPct: fixed(lowDuty) };
+  return cfg;
+}
+
+/** Only this adapter knows the host MOS schema. No browser state or file format involved. */
+export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+  const { channel, model } = options;
+  const lowSelected = cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
+  const original = lowSelected ? evaluateDevice(device, cfg) : undefined;
+  const low = original?.[channel];
+  if (lowSelected && (!low || original?.error || low.pwmTimingStatus === 'FAIL')) {
+    throw new Error(original?.error || low?.pwmTimingMessage || '低边工况无效。');
+  }
+  const local = localConfig(cfg, options, low?.dutyUsedPct);
+  const result = evaluateDevice(device, local);
+  const r = result[channel];
+  if (!r || result.error) throw new Error(result.error || '缺少器件参数。');
+  const { p, st } = result;
+  const { gd, chargeNc: q } = r;
+  if (gd.vgsTooLow || (gd.zeroDriveCurrent && r.hasPwmEdges)) throw new Error('无法越过米勒平台或驱动电流为零，无法计算有效波形。');
+  if (r.pwmTimingStatus === 'FAIL') throw new Error(r.pwmTimingMessage);
+  const bridge = local.topology === 'HALF_BRIDGE_SYNC';
+  const dc = local.topology === 'STATIC_SWITCH';
+  const duty = (r.hasPwmEdges ? r.dutyUsedPct : r.dutyEffPct) / 100;
+  if (!r.hasPwmEdges && duty > 0 && duty < 1) throw new Error('零频率下无法合成部分占空比，请设置 PWM 频率。');
+  const warnings: string[] = [];
+  if (r.hasPwmEdges && !q.over) warnings.push('剩余过驱电荷为零，米勒平台以上的栅压变化无法分辨。');
+  if (r.pwmTimingStatus === 'WARN') warnings.push(r.pwmTimingMessage);
+  if (r.missingAppliedParams.length) warnings.push(r.missingAppliedParams.join('、') + ' 缺失，WCCA 功耗可能低估。');
+  if (st?.applicable && r.hasPwmEdges && st.overall !== 'PASS') {
+    warnings.push(`跨通道最坏情况校核 · 时序 ${st.timingStatus}（裕量 ${st.tMarginNs.toFixed(1)} ns）· 米勒 ${st.millerStatus}。波形未模拟误导通电流。`);
+  }
+  const input: WaveInput = {
+    topology: bridge ? 'bridge' : dc ? 'static' : local.singleSwitchLoadType === 'RESISTIVE' ? 'resistive' : 'inductive',
+    frequencyHz: dc ? 0 : local.fswKhz * 1000, busV: r.vbus, currentA: r.iPerMosLoad,
+    rl: r.rl, rlShare: r.rlShare,
+    duty, deadNs: bridge ? r.tdeadUsedNs : 0, ron: r.rdsOhm, diodeV: r.vsdTj,
+    gate: {
+      drive: gd.vgsEff, threshold: gd.vthEff, plateau: gd.vplEff,
+      rOn: gd.rTotOn, rOff: gd.rTotOff,
+      sourceLimit: local.driveMode === 'CC' ? gd.iOnEff : undefined,
+      sinkLimit: gd.sinkLimitA,
+      qOnOver: q.onOver, qOffCurrent: q.offCurrent,
+      qPre: q.pre, qCurrent: q.current, qMiller: q.miller, qOver: q.over,
+      delayOnFloor: p.tdOn[channel] ?? 0, delayOffFloor: p.tdOff[channel] ?? 0,
+    },
+    reference: model === 'L1' ? {
+      delayOn: r.tDelayOnNs, riseI: r.tRiNs, fallV: r.tFvNs,
+      delayOff: r.tDelayOffNs, riseV: r.tRvNs, fallI: r.tFiNs,
+    } : undefined,
+  };
+  if (options.recovery && q.recovery > 0) {
+    const durationNs = p.trr[channel];
+    if (durationNs && durationNs > 0) input.recovery = { chargeNc: q.recovery, durationNs };
+    else warnings.push('没有有效的 trr，未合成反向恢复尖峰。');
+  }
+  if (r.rl && r.hasPwmEdges) {
+    warnings.push('RL 采用理想 PWM 窗口。波形沿内电流连续变化，WCCA 按谷值和峰值估算，纹波大或边沿慢时积分可能偏离。');
+  }
+  return { input, highReference: r, reference: low ?? r, warnings };
+}
+
+export function captureMos(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+  const resolved = resolveMosInput(device, cfg, options);
+  const {input} = resolved;
+  const capture = simulate(input, input.frequencyHz ? options.cycles : 1, options.rateHz);
+  return { ...resolved, capture, warnings: [...resolved.warnings, ...capture.warnings] };
+}
+
+export type MosCapture = ReturnType<typeof captureMos>;
+
+===== END FILE src/modules/mosSelector/mosWaveform.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/scopePushBridge.ts =====
+/**
+ * MOSFET WCCA WavePacket -> WAVE-Test Pro Oscilloscope Bridge
+ * Converts high-precision L1 (WCCA timing) and L2 (charge-integration) WavePackets
+ * from the MOS Selector waveform engine into lossless in-memory WAVE-Test Pro TabStates
+ * with full adaptive-solver / measured-clock metadata, RL load current traces,
+ * reverse-recovery spikes, and Min / Typ / Max corner overlay support.
+ */
+
+import type { SamplingMetadata, TabState, WaveformChannel } from '../../types/models';
+import { analyzeSamplingQuality } from '../qualityCheck';
+import { getRawPaletteColor, getSavedThemeId } from '../themeManager';
+import type {
+  EvalChannel,
+  EvaluationResult,
+  MosfetDevice,
+  OperatingConfig,
+} from './types';
+import { defaultWaveOptions } from './mosWaveform';
+import { buildWavePacket, type PushOptions, type WavePacket, type WavePacketRun } from './wavePush';
+
+export interface MosWccaPushOptions {
+  channel: EvalChannel;
+  model?: 'L1' | 'L2';
+  cycles?: number;
+  rateHz?: number;
+  angleDeg?: number;
+  recovery?: boolean;
+  overlay?: boolean;
+}
+
+export interface MosWccaPushBuildResult {
+  tab: TabState;
+  summary: {
+    partNumber: string;
+    cornerLabel: string;
+    model: 'L1' | 'L2';
+    overlay: boolean;
+    traceCount: number;
+    visibleTraceCount: number;
+    sampleCount: number;
+    fsHz: number | null;
+    durationUs: number;
+    fswKhz: number;
+    vbusV: number;
+    iPeakA: number;
+    pAvgEstW: number;
+    overlapW: number;
+    referenceOverlapW: number;
+  };
+}
+
+const POWER_SIGNALS = new Set(['P_HS', 'P_LS', 'P_overlap']);
+
+function isDefaultVisibleSignal(
+  sigName: string,
+  packet: WavePacket,
+  run: WavePacketRun,
+): boolean {
+  if (packet.options.six) return /^(Vgs_A[HL]|Vds_AH|I_load_[ABC])$/.test(sigName);
+  const isLowSide = packet.side === 'LOW_SIDE';
+  if (packet.options.overlay) {
+    return isLowSide
+      ? sigName === 'Vgs_LS' || sigName === 'Vds_LS' || sigName === 'Id_LS'
+      : sigName === 'Vgs_HS' || sigName === 'Vds_HS' || sigName === 'Id_HS';
+  }
+
+  const hasRl = Boolean(run.reference.rl);
+  const hasRr = Boolean(packet.options.recovery && run.capture.audit.recoveryNc > 0);
+  if (isLowSide) {
+    if (
+      sigName === 'Vgs_LS' ||
+      sigName === 'Vds_LS' ||
+      sigName === 'Id_LS' ||
+      sigName === 'P_LS'
+    ) {
+      return true;
+    }
+    if (hasRl && sigName === 'I_load') return true;
+    return false;
+  }
+
+  if (
+    sigName === 'Vgs_HS' ||
+    sigName === 'Vds_HS' ||
+    sigName === 'Id_HS' ||
+    sigName === 'P_HS' ||
+    sigName === 'P_overlap'
+  ) {
+    return true;
+  }
+  if (hasRl && sigName === 'I_load') return true;
+  if (hasRr && sigName === 'I_rr') return true;
+  return false;
+}
+
+function makeScopeChannel(
+  id: string,
+  name: string,
+  unit: string,
+  color: string,
+  t: Float64Array,
+  v: Float32Array,
+  fs: number | null,
+  dt: number | null,
+  meta: SamplingMetadata,
+  visible: boolean,
+  options?: {
+    isMath?: boolean;
+    badgeText?: string;
+    expr?: string;
+    stepLabel?: string;
+    runIndex?: number;
+  },
+): WaveformChannel {
+  let mn = Infinity;
+  let mx = -Infinity;
+  for (let i = 0; i < v.length; i++) {
+    const val = v[i];
+    if (!Number.isFinite(val)) continue;
+    if (val < mn) mn = val;
+    if (val > mx) mx = val;
+  }
+  if (!Number.isFinite(mn) || !Number.isFinite(mx)) {
+    mn = -1;
+    mx = 1;
+  } else if (Math.abs(mx - mn) < 1e-6) {
+    mn -= 0.5;
+    mx += 0.5;
+  } else {
+    const pad = (mx - mn) * 0.12;
+    mn -= pad;
+    mx += pad;
+  }
+
+  return {
+    id,
+    name,
+    unit,
+    color,
+    t,
+    v,
+    visible,
+    vMin: mn,
+    vMax: mx,
+    coupling: 'DC',
+    inverted: false,
+    isMath: options?.isMath ?? false,
+    channelKind: options?.isMath ? 'computed' : 'raw',
+    derivedKind: options?.isMath ? 'power' : undefined,
+    derivedBadge: options?.badgeText,
+    mathExpression: options?.expr,
+    ltspiceStepLabel: options?.stepLabel,
+    ltspiceRunIndex: options?.runIndex,
+    sourceChannelIds: [],
+    fs,
+    dt,
+    metadata: {
+      ...meta,
+      gapIndices: [...meta.gapIndices],
+    },
+  };
+}
+
+/**
+ * Converts a MOS Selector `WavePacket` (single corner or Min/Typ/Max overlay)
+ * into a lossless WAVE-Test Pro `TabState` ready for immediate Oscilloscope rendering.
+ */
+export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuildResult {
+  const themeId = getSavedThemeId();
+  const isOverlay = packet.options.overlay && packet.runs.length > 1;
+  const primaryRun =
+    packet.runs.find((r) => r.channel === packet.options.channel) ?? packet.runs[0];
+
+  // A complete electrical cycle opens on the three phase currents. All switching
+  // channels remain available for thermal analysis and edge inspection.
+  const showCurrents = !!(packet.options.six && packet.options.fullElectricalCycle && !packet.options.align);
+  const channels: Record<string, WaveformChannel> = {};
+  const drawOrder: string[] = [];
+
+  let colorIdx = 0;
+  let maxSampleCount = 0;
+  let visibleTraceCount = 0;
+
+  packet.runs.forEach((run, runIdx) => {
+    const t = run.capture.time;
+    if (t.length > maxSampleCount) maxSampleCount = t.length;
+
+    const baseMeta = analyzeSamplingQuality(t);
+    const isAdaptive = run.capture.metadata.timebasePolicy === 'adaptive-solver';
+    const fs = run.capture.metadata.sampleRate ?? (isAdaptive ? null : baseMeta.sampleRate);
+    const dt = fs && fs > 0 ? 1 / fs : isAdaptive ? null : baseMeta.medianDt;
+
+    const meta: SamplingMetadata = {
+      ...baseMeta,
+      gapCount: isAdaptive ? 0 : baseMeta.gapCount,
+      gapIndices: isAdaptive ? [] : [...baseMeta.gapIndices],
+      signalNanCount: 0,
+      dataProvenance: run.capture.metadata.dataProvenance,
+      sourceModel: `mos_wcca_${run.capture.metadata.sourceModel.toLowerCase()}`,
+      timebasePolicy: run.capture.metadata.timebasePolicy,
+      sampleRate: fs,
+    };
+
+    // Each of the three adaptive phase clocks is shared by 16 traces.
+    const clocks = new Map<Float64Array,SamplingMetadata>([[t,meta]]);
+    const cornerTag = run.channel.toUpperCase();
+
+    for (const trace of run.capture.traces) {
+      const id = isOverlay
+        ? `mos_${run.channel}_${trace.name.toLowerCase()}`
+        : `mos_${trace.name.toLowerCase()}`;
+      const displayName = isOverlay ? `[${cornerTag}] ${trace.name}` : trace.name;
+      const phase = /^I_load_([ABC])$/.exec(trace.name)?.[1];
+      const visible = showCurrents ? !!phase : isDefaultVisibleSignal(trace.name, packet, run);
+      if (visible) visibleTraceCount++;
+
+      const isPower = POWER_SIGNALS.has(trace.name) || trace.unit==='W';
+      const color = getRawPaletteColor(themeId, phase ? 'ABC'.indexOf(phase) + 3 * runIdx : colorIdx);
+      colorIdx++;
+      const expr =
+        trace.name === 'P_HS'
+          ? 'Id_HS(t) * Vds_HS(t)'
+          : trace.name === 'P_LS'
+            ? 'Id_LS(t) * Vds_LS(t)'
+            : trace.name === 'P_overlap'
+              ? packet.topology === 'HALF_BRIDGE_SYNC' && !run.reference.rl
+                ? '(Vbus + Vclamp) * I_branch(t) * f_I(t) * f_V(t)'
+                : 'Vbus * I_branch(t) * f_I(t) * f_V(t)'
+              : undefined;
+
+      if (!clocks.has(trace.t)) clocks.set(trace.t,{
+        ...meta,...analyzeSamplingQuality(trace.t),gapIndices:[],gapCount:0,
+        sampleRate:null,timebasePolicy:'adaptive-solver',dataProvenance:'simulated_switching',
+      });
+      maxSampleCount=Math.max(maxSampleCount,trace.t.length);
+      channels[id] = makeScopeChannel(
+        id,
+        displayName,
+        trace.unit,
+        color,
+        trace.t,
+        trace.v,
+        fs,
+        dt,
+        clocks.get(trace.t)!,
+        visible,
+        {
+          isMath: isPower,
+          badgeText: isPower ? packet.options.model : undefined,
+          expr,
+          stepLabel: isOverlay ? cornerTag : undefined,
+          runIndex: isOverlay ? runIdx : undefined,
+        },
+      );
+      drawOrder.push(id);
+    }
+  });
+
+  // Choose sensible active & trigger channels
+  const sideSuffix = packet.options.six ? 'ah' : packet.side === 'LOW_SIDE' ? 'ls' : 'hs';
+  const preferredActive = showCurrents
+    ? (isOverlay ? `mos_${primaryRun.channel}_i_load_a` : 'mos_i_load_a')
+    : isOverlay
+    ? `mos_${primaryRun.channel}_vds_${sideSuffix}`
+    : `mos_vds_${sideSuffix}`;
+  const activeChannelId = channels[preferredActive]
+    ? preferredActive
+    : drawOrder[0] || '';
+
+  const preferredTrig = isOverlay
+    ? `mos_${primaryRun.channel}_vgs_${sideSuffix}`
+    : `mos_vgs_${sideSuffix}`;
+  const triggerChannelId = channels[preferredTrig] ? preferredTrig : activeChannelId;
+
+  const isStatic = packet.topology === 'STATIC_SWITCH' || !(packet.fswKhz > 0);
+  const freqLabel = isStatic ? 'DC' : `${packet.fswKhz}kHz`;
+  const cornerSuffix = isOverlay ? 'ALL' : primaryRun.channel.toUpperCase();
+  const rlTag = primaryRun.reference.rl ? '_RL' : '';
+  const electricalTag = packet.options.six ? `_fe${packet.options.electricalHz}Hz` : '';
+  const fileName = `WCCA_${packet.partNumber}_${packet.options.model}_${cornerSuffix}${rlTag}_${freqLabel}${electricalTag}.wcca`;
+
+  const primaryTime = primaryRun.capture.time;
+  const durationSec =
+    primaryTime.length > 1 ? primaryTime[primaryTime.length - 1] - primaryTime[0] : 0;
+
+  const idTrace =
+    primaryRun.capture.traces.find((tr) => tr.name === (packet.options.six?'Id_AH':packet.side === 'LOW_SIDE' ? 'Id_LS' : 'Id_HS')) ??
+    primaryRun.capture.traces.find((tr) => tr.name === 'I_load');
+  let iPeakA = 0;
+  if (idTrace) {
+    for (let i = 0; i < idTrace.v.length; i++) {
+      const a = Math.abs(idTrace.v[i]);
+      if (Number.isFinite(a) && a > iPeakA) iPeakA = a;
+    }
+  }
+
+  const pAvgEstW = packet.options.six
+    ? primaryRun.capture.audit.highW + (primaryRun.capture.audit.lowW ?? 0)
+    : packet.side === 'LOW_SIDE' && primaryRun.capture.audit.lowW !== null
+      ? primaryRun.capture.audit.lowW
+      : primaryRun.capture.audit.highW;
+
+  const cornerLabel = isOverlay
+    ? 'Min / Typ / Max 叠加'
+    : primaryRun.channel === 'max'
+      ? 'Max 最劣'
+      : primaryRun.channel === 'typ'
+        ? 'Typ 典型'
+        : 'Min 最小';
+
+  const tab: TabState = {
+    id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    fileName,
+    mosSide: packet.side,
+    mosLossAudit: packet.runs.map(run => run.lossAudit).filter(Boolean).join('\n\n') || undefined,
+    mosSignalPrefix: isOverlay ? 'mos_'+primaryRun.channel+'_' : 'mos_',
+    channels,
+    drawOrder,
+    activeChannelId,
+    separateView: !showCurrents,
+    plotMode: 'time',
+    view: { startIndex: 0, endIndex: Math.max(1, maxSampleCount) },
+    cursors: {
+      enabled: false,
+      mode: 'off',
+      x1: null,
+      x2: null,
+      y1: null,
+      y2: null,
+      trackingChannel: activeChannelId,
+    },
+    measurementGate: 'view',
+    selectedMeasurements: [],
+    triggerConfig: {
+      enabled: false,
+      channelId: triggerChannelId,
+      type: 'rising',
+      level: primaryRun.reference.gd.vthEff,
+      positionPercent: 15,
+    },
+    fftOptions: {
+      window: 'hann',
+      scale: 'db',
+      range: 'view',
+      removeDC: true,
+      zeroPadding: 1,
+    },
+    motorConfig: { enabled: false, rpm: null, polePairs: null },
+    annotations: [],
+    annotationMode: false,
+    annotationsVisible: true,
+    isOverlap: false,
+  };
+
+  return {
+    tab,
+    summary: {
+      partNumber: packet.partNumber,
+      cornerLabel,
+      model: packet.options.model,
+      overlay: isOverlay,
+      traceCount: drawOrder.length,
+      visibleTraceCount,
+      sampleCount: primaryTime.length,
+      fsHz: primaryRun.capture.metadata.sampleRate,
+      durationUs: durationSec * 1e6,
+      fswKhz: packet.fswKhz,
+      vbusV: primaryRun.reference.vbus,
+      iPeakA,
+      pAvgEstW,
+      overlapW: packet.side === 'LOW_SIDE' ? 0 : primaryRun.capture.audit.overlapW,
+      referenceOverlapW: primaryRun.referenceOverlapW,
+    },
+  };
+}
+
+/**
+ * Convenience wrapper building a WAVE-Test Pro `TabState` directly from MOSFET + OperatingConfig.
+ */
+export function buildMosWccaSwitchingTab(
+  mos: MosfetDevice,
+  cfg: OperatingConfig,
+  res: EvaluationResult,
+  options: MosWccaPushOptions,
+): MosWccaPushBuildResult | null {
+  const ch =
+    options.channel === 'min'
+      ? res.min
+      : options.channel === 'typ'
+        ? res.typ
+        : res.max;
+  if (!ch || res.error) return null;
+
+  const dc = cfg.topology === 'STATIC_SWITCH';
+  const pushOpts: PushOptions = {
+    channel: options.channel,
+    model: options.model ?? defaultWaveOptions.model,
+    cycles: dc ? 1 : Math.max(1, Math.min(20, Math.round(options.cycles ?? defaultWaveOptions.cycles))),
+    rateHz: options.rateHz,
+    angleDeg: options.angleDeg ?? defaultWaveOptions.angleDeg,
+    recovery: options.recovery ?? (cfg.topology === 'HALF_BRIDGE_SYNC' || defaultWaveOptions.recovery),
+    overlay: options.overlay ?? false,
+  };
+
+  try {
+    const packet = buildWavePacket(mos, cfg, pushOpts);
+    return convertWavePacketToScopeTab(packet);
+  } catch {
+    return null;
+  }
+}
+
+===== END FILE src/modules/mosSelector/scopePushBridge.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/sixSwitch.ts =====
+import { computeDutySample } from '../../shared/modulation';
+import { resolveMosInput, type WaveOptions } from './mosWaveform';
+import { averagePower, switchingFractions, type Trace } from './waveform/engine';
+import { gateProfile } from './waveform/gate';
+import type { MosfetDevice, OperatingConfig } from './types';
+import type { WavePacketRun } from './wavePush';
+
+export interface SixOptions extends WaveOptions {
+  depth: number;
+  phase: number;
+  electricalHz: number;
+  fullElectricalCycle?: boolean;
+}
+
+const TAU = 2 * Math.PI;
+export const MAX_ELECTRICAL_CARRIERS = 600;
+const phases = ['A', 'B', 'C'];
+const MAX_POINTS = 600001;
+type Transition = {
+  ns: number;
+  toHigh: boolean;
+  gate: ReturnType<typeof gateProfile>;
+  rr?: { chargeNc: number; durationNs: number };
+};
+
+// Build transitions on an absolute carrier clock. Adjacent clamped DPWM intervals
+// share their gate state; no artificial commutation at a carrier boundary.
+function commands(duties: number[], period: number) {
+  const edges: { ns: number; toHigh: boolean }[] = [];
+  let high = false;
+  function set(ns: number, toHigh: boolean) {
+    if (high !== toHigh) edges.push({ ns, toHigh });
+    high = toHigh;
+  }
+  duties.forEach((d, j) => {
+    const start = (j - 1) * period;
+    set(start, d >= 1 - 1e-12);
+    if (d > 1e-12 && d < 1 - 1e-12) {
+      set(start + ((1 - d) * period) / 2, true);
+      set(start + ((1 + d) * period) / 2, false);
+    }
+  });
+  return edges;
+}
+
+// One timebase for all 3 legs. Resolve switch instants on both sides of each
+// discontinuity while retaining uniform baseline samples for the current sine.
+function sampleClock(legs: Transition[][], period: number, end: number, dead: number) {
+  const grid: number[] = [];
+  const cycles = end / period;
+  const count = Math.ceil(Math.max(24 * cycles, 512));
+  for (let i = 0; i <= count; i++) grid.push((i * end) / count);
+  const density = Math.max(4, Math.min(64, Math.floor(8500 / cycles) - 4));
+  function boundary(t: number) {
+    grid.push(t - 1e-5, t, t + 1e-5);
+  }
+  function span(start: number, length: number, n: number) {
+    boundary(start);
+    if (length <= 0) return;
+    for (let j = 1; j < n; j++) grid.push(start + (length * j) / n);
+    boundary(start + length);
+  }
+  for (const leg of legs)
+    for (const { ns, gate: g, rr } of leg) {
+      const e = g.times;
+      for (const t of g.onKnots) boundary(ns + dead + t);
+      for (const t of g.offKnots) boundary(ns + t);
+      span(ns, e.delayOff, 8);
+      span(ns + e.delayOff, e.riseV, density);
+      span(ns + e.delayOff + e.riseV, e.fallI, density);
+      span(ns + g.off, g.tail, 8);
+      span(ns + dead, e.delayOn, 8);
+      span(ns + dead + e.delayOn, e.riseI, density);
+      span(ns + dead + e.delayOn + e.riseI, e.fallV, density);
+      span(ns + dead + g.on, g.top, 8);
+      if (rr) span(ns + dead + e.delayOn + e.riseI, rr.durationNs, 16);
+    }
+  grid.sort((a, b) => a - b);
+  const out = [0];
+  for (const t of grid) if (t > out[out.length - 1] + 1e-8 && t < end - 1e-8) out.push(t);
+  out.push(end);
+  if (out.length > MAX_POINTS) throw Error('六管同步采样超过 60 万点，请改用局部 PWM 周期。');
+  return Float64Array.from(out);
+}
+
+export function captureSix(device: MosfetDevice, cfg: OperatingConfig, o: SixOptions): WavePacketRun {
+  const hz = cfg.fswKhz * 1000;
+  if (
+    cfg.topology !== 'THREE_PHASE_SVPWM' ||
+    !(hz > 0) ||
+    ![hz, o.depth, o.phase, o.angleDeg, o.electricalHz].every(Number.isFinite) ||
+    o.depth < 0 ||
+    o.depth > 1 ||
+    Math.abs(o.electricalHz) > hz / 2 ||
+    !Number.isInteger(o.cycles) ||
+    o.cycles < 1 ||
+    o.cycles > 20
+  )
+    throw Error('请检查调制度 (0–1)、相角、电频率和载波周期数。');
+  if (o.fullElectricalCycle && !o.electricalHz) throw Error('完整电周期需要非零电频率。');
+  const period = 1e9 / hz;
+  const end = o.fullElectricalCycle ? 1e9 / Math.abs(o.electricalHz) : period * o.cycles;
+  if (end / period > MAX_ELECTRICAL_CARRIERS + 1e-7)
+    throw Error('完整电周期超过 600 个载波，请改用局部 PWM 周期。');
+  const angle = (ns: number) => TAU * (o.angleDeg / 360 + ns * 1e-9 * o.electricalHz);
+  const sine = (i: number, ns: number) => Math.sin(angle(ns) - (i * TAU) / 3);
+  const warnings = new Set<string>([
+    '理想平衡正弦相电流，未模拟电机纹波。占空比按每个载波中心更新，沿时序按换流时刻的电流估算。',
+  ]);
+  if (o.electricalHz === 0) warnings.add('0 Hz 固定电角度，三相电流保持不变。');
+  if (Math.abs(o.electricalHz) > hz / 10) warnings.add('每电周期少于 10 个载波，开关损耗估算误差可能较大。');
+
+  // Only obtain gate/charge parameters from a symmetric reference bridge.
+  // Actual high and low timing budgets are checked against successive commands below.
+  function resolve(magnitude: number) {
+    const c = cfg.iload;
+    const k = Math.SQRT2 * magnitude;
+    const r = resolveMosInput(
+      device,
+      {
+        ...cfg,
+        topology: 'HALF_BRIDGE_SYNC',
+        bridgeSide: 'HIGH_SIDE',
+        singleSwitchLoadType: 'INDUCTIVE',
+        dutyPct: { ...cfg.dutyPct, min: 50, typ: 50, max: 50, autoFromTol: false },
+        iload: { ...c, min: k * c.min, typ: k * c.typ, max: k * c.max },
+      },
+      o,
+    );
+    r.warnings.forEach((w) => warnings.add(w.replace(/（裕量 [^）]+）/, '（各沿裕量随电流变化）')));
+    return r;
+  }
+  const { input, reference } = resolve(1);
+  const { busV, ron, diodeV, gate, deadNs: dead, currentA: peak } = input;
+  if (
+    ![busV, ron, diodeV, dead, peak].every(Number.isFinite) ||
+    ron <= 0 ||
+    peak < 0 ||
+    diodeV < 0 ||
+    peak * ron >= busV
+  )
+    throw Error('工况超出分段模型范围，请检查相电流峰值、母线电压和导通电阻。');
+  const phasePeak = reference.iloadInput;
+  const duties = Array.from({ length: Math.ceil(end / period) + 2 }, (_, j) => {
+    const d = computeDutySample(
+      angle((j - 0.5) * period) + (o.phase * Math.PI) / 180,
+      o.depth,
+      cfg.dynoModulation?.mode ?? 'SVPWM',
+    );
+    return [d.da, d.db, d.dc];
+  });
+  let referenceOverlapW = 0;
+  const legs = phases.map((phase, i) => {
+    const edges = commands(
+      duties.map((d) => d[i]),
+      period,
+    );
+    const leg: Transition[] = [];
+    for (const [j, { ns, toHigh }] of edges.entries()) {
+      if (ns >= end) break;
+      // At -T the initial state is only a boundary condition.
+      if (ns <= -period) continue;
+      const window = (edges[j + 1]?.ns ?? end + period) - ns;
+      const s = sine(i, ns);
+      const r = resolve(Math.abs(s) < 1e-12 ? 0 : Math.abs(s));
+      const g = gateProfile(r.input.gate, false, r.input.reference);
+      const incomingHard = toHigh === s >= 0;
+      const rr = incomingHard ? r.input.recovery : undefined;
+      const e = g.times;
+      if (
+        g.on + dead > window + 1e-5 ||
+        g.off > dead + e.delayOn + 1e-5 ||
+        (rr && dead + e.delayOn + e.riseI + rr.durationNs > window)
+      )
+        throw Error(phase + ' 相开关时序超出脉宽或死区，请检查调制度、死区和驱动能力。');
+      if (g.on + dead + g.top > window || g.off + g.tail > window + dead)
+        warnings.add('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
+      if (ns >= 0) {
+        const ref = r.reference;
+        const currentNs = incomingHard ? ref.tRiNs * ref.gd.riseWeight : ref.tFiNs * ref.gd.fallWeight;
+        const voltageNs = incomingHard ? ref.tFvNs : ref.tRvNs;
+        referenceOverlapW += (ref.iPerMosLoad * ((busV + diodeV) * currentNs + (busV * voltageNs) / 2)) / end;
+      }
+      leg.push({ ns, toHigh, gate: g, rr });
+    }
+    return leg;
+  });
+  const ns = sampleClock(legs, period, end, dead);
+  const time = Float64Array.from(ns, (t) => t * 1e-9);
+  const traces: Trace[] = [];
+  const splitW = { current: 0, voltage: 0 };
+  function channel(name: string, unit: string) {
+    const v = new Float32Array(ns.length);
+    traces.push({ name, unit, v, t: time });
+    return v;
+  }
+  function side(id: string) {
+    return {
+      pwm: channel('PWM_' + id, 'V'),
+      vgs: channel('Vgs_' + id, 'V'),
+      ig: channel('Ig_' + id, 'A'),
+      vds: channel('Vds_' + id, 'V'),
+      id: channel('Id_' + id, 'A'),
+      p: channel('P_' + id, 'W'),
+    };
+  }
+  legs.forEach((leg, i) => {
+    const phase = phases[i];
+    const h = side(phase + 'H'),
+      l = side(phase + 'L');
+    const load = channel('I_load_' + phase, 'A');
+    const branch = cfg.parallelCount > 1 ? channel('I_branch_' + phase, 'A') : undefined;
+    const recovery = channel('I_rr_' + phase, 'A'),
+      overlap = channel('P_overlap_' + phase, 'W'),
+      dt = channel('DeadTime_' + phase, '');
+    let pos = -1,
+      prevCurrent = 0;
+    for (let j = 0; j < ns.length; j++) {
+      const t = ns[j];
+      while (pos + 1 < leg.length && leg[pos + 1].ns <= t) pos++;
+      const edge = leg[pos];
+      const toHigh = edge?.toHigh ?? duties[0][i] >= 1 - 1e-12;
+      const age = edge ? t - edge.ns : Infinity;
+      const on = age >= dead;
+      const g = edge?.gate;
+      const incoming = g && on ? g.sample(true, age - dead) : { v: on ? gate.drive : 0, i: 0 };
+      const outgoing = g ? g.sample(false, age) : { v: 0, i: 0 };
+      const hs = toHigh ? incoming : outgoing,
+        ls = toHigh ? outgoing : incoming;
+      h.pwm[j] = toHigh && on ? gate.drive : 0;
+      l.pwm[j] = !toHigh && on ? gate.drive : 0;
+      dt[j] = Number(!on);
+      h.vgs[j] = hs.v;
+      l.vgs[j] = ls.v;
+      h.ig[j] = hs.i;
+      l.ig[j] = ls.i;
+      const s = sine(i, t);
+      load[j] = phasePeak * s;
+      if (branch) branch[j] = peak * s;
+      const reverse = s < 0;
+      const hardOn = toHigh !== reverse;
+      const current = peak * Math.abs(s);
+      // For negative phase current the low switch is the hard-commutating device.
+      const { iFraction, vFraction } = switchingFractions(g ?? null, hardOn, hardOn ? age - dead : age);
+      const rr = edge?.rr;
+      let irr = 0;
+      if (rr && hardOn) {
+        const x = age - dead - edge.gate.times.delayOn - edge.gate.times.riseI;
+        irr = ((2 * rr.chargeNc) / rr.durationNs) * Math.max(0, 1 - Math.abs((2 * x) / rr.durationNs - 1));
+      }
+      recovery[j] = irr;
+      const id = current * iFraction + irr;
+      const freeId = id - current;
+      const share = Math.max(
+        0,
+        Math.min(1, ((reverse ? hs : ls).v - gate.threshold) / (gate.plateau - gate.threshold)),
+      );
+      const clamp = freeId < 0 ? (1 - share) * diodeV + share * Math.min(diodeV, -freeId * ron) : 0;
+      const vds = (busV + clamp) * vFraction + (1 - vFraction) * current * ron;
+      h.id[j] = reverse ? freeId : id;
+      l.id[j] = reverse ? id : freeId;
+      h.vds[j] = reverse ? busV - vds : vds;
+      l.vds[j] = reverse ? vds : busV - vds;
+      h.p[j] = h.id[j] * h.vds[j];
+      l.p[j] = l.id[j] * l.vds[j];
+      overlap[j] = (busV + clamp) * current * iFraction * vFraction;
+      const currentW = vFraction === 1 ? overlap[j] : 0;
+      if (j) splitW.current += ((prevCurrent + currentW) * 0.5 * (t - ns[j - 1])) / end;
+      prevCurrent = currentW;
+    }
+  });
+  const power = (re: RegExp) =>
+    traces.filter((tr) => re.test(tr.name)).reduce((s, tr) => s + averagePower(tr.t, tr.v), 0);
+  const overlapW = power(/^P_overlap_/);
+  splitW.voltage = overlapW - splitW.current;
+  return {
+    channel: o.channel,
+    reference,
+    referenceOverlapW,
+    warnings: [...warnings],
+    capture: {
+      time,
+      traces,
+      markers: [],
+      times: undefined,
+      warnings: [...warnings],
+      periodS: period * 1e-9,
+      metadata: {
+        dataProvenance: 'simulated_switching',
+        sourceModel: o.model,
+        timebasePolicy: 'adaptive-solver',
+        sampleRate: null,
+      },
+      audit: {
+        highW: power(/^P_[ABC]H$/),
+        lowW: power(/^P_[ABC]L$/),
+        overlapW,
+        splitW,
+        recoveryNc: period * power(/^I_rr_/),
+      },
+    },
+  };
+}
+
+===== END FILE src/modules/mosSelector/sixSwitch.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/wavePush.ts =====
+import { bridgeLossAudit } from './bridgeLossAudit';
+import { evaluateDevice } from './wccaEngine';
+import {captureSix} from './sixSwitch';
+import type { BridgeSide, ChannelResult, EvalChannel, MosfetDevice, OperatingConfig, TopologyType } from './types';
+import { captureMos, type WaveOptions } from './mosWaveform';
+import type { Capture } from './waveform/engine';
+
+export interface PushOptions extends WaveOptions {
+  /** Whether to push all three Min / Typ / Max corners together for overlay comparison */
+  overlay: boolean;
+  six?: boolean;
+  depth?: number;
+  phase?: number;
+  electricalHz?: number;
+  fullElectricalCycle?: boolean;
+  align?: 'Vgs'|'Vds';
+  falling?: boolean;
+}
+
+export interface WavePacketRun {
+  channel: EvalChannel;
+  capture: Capture;
+  reference: ChannelResult;
+  referenceOverlapW: number;
+  lossAudit?: string;
+  warnings: string[];
+}
+
+export interface WavePacket {
+  format: 'mos-wcca-wave-packet';
+  version: '1.0';
+  createdAt: string;
+  partNumber: string;
+  topology: TopologyType;
+  side?: BridgeSide;
+  fswKhz: number;
+  options: PushOptions;
+  runs: WavePacketRun[];
+}
+
+export const WAVE_PUSH_EVENT = 'mos-wcca-wave-push';
+
+export function buildWavePacket(
+  device: MosfetDevice,
+  cfg: OperatingConfig,
+  options: PushOptions,
+): WavePacket {
+  const modulation = options.six && cfg.topology === 'THREE_PHASE_SVPWM' ? {
+    depth: options.depth ?? cfg.dynoModulation?.normalizedDepth ?? .8,
+    phase: options.phase ?? cfg.dynoModulation?.phaseOffsetDeg ?? 0,
+    electricalHz: options.electricalHz ?? cfg.dynoModulation?.electricalHz ?? 0,
+    rateHz: undefined,
+  } : undefined;
+  const channels: EvalChannel[] = options.overlay ? ['min', 'typ', 'max'] : [options.channel];
+  const runs: WavePacketRun[] = channels.map((ch) => {
+    if (modulation) return captureSix(device, cfg, { ...options, ...modulation, channel: ch });
+    const res = captureMos(device, cfg, { ...options, channel: ch });
+    let lossAudit: string | undefined;
+    if (cfg.topology === 'HALF_BRIDGE_SYNC') {
+      // Compare both switches at this physical command, even at reversed LS corners.
+      const high = res.highReference;
+      const d = high.dutyUsedPct;
+      const low = cfg.bridgeSide === 'LOW_SIDE' ? res.reference : evaluateDevice(device, {
+        ...cfg, bridgeSide: 'LOW_SIDE', dutyPct: { ...cfg.dutyPct, min: d, typ: d, max: d, autoFromTol: false },
+      })[ch];
+      if (low) lossAudit = bridgeLossAudit(res.capture, high, low, ch, options.model);
+    }
+    return {
+      lossAudit,
+      channel: ch,
+      capture: res.capture,
+      reference: res.reference,
+      referenceOverlapW: res.reference.parts.pSw,
+      warnings: res.warnings,
+    };
+  });
+
+  return {
+    format: 'mos-wcca-wave-packet',
+    version: '1.0',
+    createdAt: new Date().toISOString(),
+    partNumber: device.meta.part_number || 'MOSFET',
+    topology: cfg.topology,
+    side: cfg.topology === 'HALF_BRIDGE_SYNC' ? cfg.bridgeSide : undefined,
+    fswKhz: cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz,
+    options: { ...options, ...modulation },
+    runs,
+  };
+}
+
+/**
+ * Dispatches a WavePacket via cancelable CustomEvent on `target`.
+ * Returns true if a receiver called `event.preventDefault()` to confirm receipt.
+ */
+export function dispatchWavePacket(target: EventTarget, packet: WavePacket): boolean {
+  if (typeof CustomEvent === 'undefined') return false;
+  const ev = new CustomEvent<WavePacket>(WAVE_PUSH_EVENT, {
+    detail: packet,
+    cancelable: true,
+  });
+  return !target.dispatchEvent(ev);
+}
+
+===== END FILE src/modules/mosSelector/wavePush.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/waveform/engine.ts =====
+import { rlCurrent, type RlCycle } from '../physics/steadyRl';
+import { gateProfile, type EdgeTimes, type GateInput } from './gate';
+
+export interface WaveInput {
+  topology: 'bridge' | 'inductive' | 'resistive' | 'static';
+  busV: number;
+  currentA: number;
+  rl?: RlCycle;
+  rlShare?: number;
+  frequencyHz: number;
+  duty: number;
+  deadNs: number;
+  ron: number;
+  diodeV: number;
+  gate: GateInput;
+  reference?: EdgeTimes;
+  recovery?: { chargeNc: number; durationNs: number };
+}
+
+export interface Marker {
+  startS: number;
+  endS: number;
+  label: string;
+  edge?: 'voltage' | 'current';
+  kind: 'on' | 'off' | 'dead' | 'rr';
+}
+
+export interface Trace {
+  name: string;
+  unit: string;
+  t: Float64Array;
+  v: Float32Array;
+}
+
+const units = {
+  PWM_HS: 'V', PWM_LS: 'V', Vgs_HS: 'V', Vgs_LS: 'V', Ig_HS: 'A', Ig_LS: 'A',
+  Vds_HS: 'V', Vds_LS: 'V', Id_HS: 'A', Id_LS: 'A', Vsw: 'V', I_load: 'A', I_branch: 'A',
+  I_rr: 'A', P_HS: 'W', P_LS: 'W', P_overlap: 'W', DeadTime: '',
+};
+
+export type Signal = keyof typeof units;
+
+function clock(period: number, cycles: number, knots: number[], rate?: number) {
+  const limit = 600000;
+  if (rate !== undefined) {
+    if (!Number.isFinite(rate) || rate <= 0) throw new Error('采样率无效。');
+    const count = Math.round(period * 1e-9 * rate);
+    if (count < 32 || count * cycles > limit) throw new Error('等间隔采样需每周期至少 32 点、总计不超过 60 万点。请调整周期数或使用自适应采样。');
+    return Float64Array.from({ length: count * cycles + 1 }, (_, i) => i * period / count);
+  }
+  // Knots include gate transitions and both sides of discontinuities.
+  const grid = new Set<number>();
+  for (const ns of knots) {
+    const t = ns % period;
+    grid.add(t);
+
+  }
+  const ordered = [...grid].sort((a,b) => a - b).filter((v,i,a) =>
+    v < period - 1e-8 && (!i || v - a[i - 1] > 1e-8));
+  if (ordered.length * cycles > limit) throw new Error('采样点过多，请减少周期数。');
+  const out = new Float64Array(ordered.length * cycles + 1);
+  for (let i = 0; i < cycles; i++) {
+    ordered.forEach((t,j) => { out[i * ordered.length + j] = i * period + t; });
+  }
+  out[out.length - 1] = period * cycles;
+  return out;
+}
+
+export function averagePower(t: Float64Array, p: Float32Array) {
+  let energy = 0;
+  for (let i = 1; i < t.length; i++) energy += (p[i] + p[i-1]) * 0.5 * (t[i] - t[i-1]);
+  return energy / (t[t.length-1] - t[0]);
+}
+
+// Switching progress of the hard-commutating device, referenced to its last gate command.
+export function switchingFractions(profile: ReturnType<typeof gateProfile> | null, high: boolean, age: number, resistive = false) {
+  let iFraction = high ? 1 : 0;
+  let vFraction = 1 - iFraction;
+  if (profile) {
+    const e = profile.times;
+    if (high) {
+      const x = age - e.delayOn;
+      vFraction = 1 - Math.min(1, Math.max(0, (x - e.riseI) / e.fallV));
+      iFraction = resistive ? 1 - vFraction : x < 0 ? 0 : profile.ri(x);
+    } else {
+      const x = age - e.delayOff;
+      vFraction = Math.min(1, Math.max(0, x / e.riseV));
+      iFraction = resistive ? 1 - vFraction : x < e.riseV ? 1 : 1 - profile.fi(x - e.riseV);
+    }
+  }
+  return { iFraction, vFraction };
+}
+
+export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
+  const { topology, busV, currentA, duty, ron, diodeV, frequencyHz, gate } = input;
+  if (!Number.isInteger(cycles) || cycles < 1 || cycles > 20 ||
+      ![busV,currentA,duty,ron,diodeV,frequencyHz,input.deadNs,gate.drive].every(Number.isFinite) ||
+      busV <= 0 || currentA < 0 || duty < 0 || duty > 1 || ron <= 0 || diodeV < 0 ||
+      input.deadNs < 0 || frequencyHz < 0 || gate.drive <= 0 || ron * currentA >= busV) {
+    throw new Error('工况超出分段模型范围，请检查电压、电流、导通电阻和时序。');
+  }
+  if (topology === 'static' && duty !== 0 && duty !== 1) {
+    throw new Error('静态工况仅支持 0% 或 100% 占空比。');
+  }
+  const bridge = topology === 'bridge';
+  const resistive = topology === 'resistive';
+  const switching = topology !== 'static' && duty > 0 && duty < 1;
+  if (switching && !frequencyHz) throw new Error('开关工况需要正的 PWM 频率。');
+  const period = frequencyHz ? 1e9 / frequencyHz : 1e6;
+  const dead = bridge && switching ? input.deadNs : 0;
+  const split = duty * period;
+  const profile = switching ? gateProfile(gate, resistive, input.reference) : null;
+  const markers: Marker[] = [];
+  const warnings: string[] = [];
+  const knots = Array.from({length: 129}, (_, i) => period * i / 128);
+  // Bound discontinuities on both sides. Exact segment boundaries can round to
+  // either side when subtracting the command time from a large timestamp.
+  function boundary(t: number) {
+    const epsilon = Math.min(0.00001, period*1e-8);
+    knots.push(t, t+epsilon, t >= epsilon ? t-epsilon : period+t-epsilon);
+  }
+  function span(start: number, width: number, label?: string, kind: Marker['kind'] = 'on', edge?: Marker['edge']) {
+    if (width <= 0) return;
+    boundary(start);
+    boundary(start+width);
+    const steps = Math.max(edge ? 512 : 256, Math.min(1024, Math.ceil(width)));
+    for (let i = 0; i <= steps; i++) knots.push(start + width * i / steps);
+    if (label) markers.push({ startS: start * 1e-9, endS: (start + width) * 1e-9, label, kind, edge });
+  }
+
+  // Sample both the exponential boundary layer and any zero-current interval.
+  if (input.rl) {
+    for (const s of input.rl.segments) {
+      const start = s.startS*1e9;
+      const duration = s.activeS*1e9;
+      boundary(start);
+      boundary(start+duration);
+      if (duration>0) {
+        const spanNs = Math.min(duration,16*s.tau*1e9);
+        for (let j=1;j<=512;j++) knots.push(start+spanNs*j/512);
+      }
+    }
+  }
+  const recovery = switching && !resistive ? input.recovery : undefined;
+  let recoveryStart = 0;
+  if (profile) {
+    const { times: e, on, off } = profile;
+    const window = bridge ? Math.min(split, period - split) - dead : split;
+    const offWindow = bridge ? dead + e.delayOn : period - split;
+    if (window <= 0 || on > window + 1e-5 || off > offWindow + 1e-5) {
+      throw new Error(`时序不可行：开通需 ${on.toFixed(1)} ns，可用 ${window.toFixed(1)} ns；关断需 ${off.toFixed(1)} ns，可用 ${offWindow.toFixed(1)} ns。`);
+    }
+    if (on + profile.top > window || off + profile.tail > (bridge ? window + 2 * dead : offWindow)) {
+      warnings.push('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
+    }
+    span(0, dead, '死区', 'dead');
+    span(split, dead, '死区', 'dead');
+    for (const low of bridge ? [false, true] : [false]) {
+      const rise = low ? split + dead : dead;
+      const fall = low ? 0 : split;
+      for (const offset of profile.onKnots) boundary(rise+offset);
+      for (const offset of profile.offKnots) boundary(fall+offset);
+      span(rise, e.delayOn, low ? undefined : '开通延时');
+      span(rise + e.delayOn, e.riseI, low ? undefined : 'Id 上升', 'on', 'current');
+      span(rise + e.delayOn + e.riseI, e.fallV, low ? undefined : 'Vds 下降', 'on', 'voltage');
+      span(rise + on, profile.top);
+      span(fall, e.delayOff, low ? undefined : '关断延时', 'off');
+      span(fall + e.delayOff, e.riseV, low ? undefined : 'Vds 上升', 'off', 'voltage');
+      span(fall + e.delayOff + e.riseV, e.fallI, low ? undefined : 'Id 下降', 'off', 'current');
+      span(fall + off, profile.tail);
+    }
+    if (recovery) {
+      const { durationNs, chargeNc } = recovery;
+      if (!(durationNs > 0 && chargeNc >= 0 && Number.isFinite(durationNs + chargeNc))) throw new Error('反向恢复参数无效。');
+      recoveryStart = dead + e.delayOn + e.riseI;
+      if (recoveryStart + durationNs > split) throw new Error('反向恢复时间超出导通窗口。');
+      span(recoveryStart, durationNs, '反向恢复', 'rr');
+      knots.push(recoveryStart + durationNs / 2);
+    }
+  }
+  const ns = clock(period, cycles, knots, rateHz);
+  const time = Float64Array.from(ns, t => t * 1e-9);
+  const signals = (Object.keys(units) as Signal[]).filter(k => bridge || (!k.endsWith('_LS') && k !== 'Vsw' && k !== 'DeadTime'));
+  if (!input.rl || input.rlShare === 1 || input.rlShare === undefined) {
+    signals.splice(signals.indexOf('I_branch'),1);
+  }
+  const traces: Trace[] = signals.map(name => ({ name, unit: units[name], t: time, v: new Float32Array(time.length) }));
+  const data = Object.fromEntries(traces.map(ch => [ch.name,ch.v])) as Partial<Record<Signal,Float32Array>>;
+  const dt = rateHz ? period * cycles / (time.length - 1) : 0;
+  if (profile && dt && markers.some(m => (m.endS-m.startS)*1e9 < 10*dt)) {
+    warnings.push('部分边沿不足 10 个采样间隔，请提高采样率或切换自适应采样。');
+  }
+
+  const samplesPerPeriod = (ns.length - 1) / cycles;
+  // Steady periodic boundary condition: LS turn-off begins at t=0.
+  // Signed currents are drain-to-source. Positive load current exits the midpoint.
+  for (let j = 0; j < ns.length; j++) {
+    const t = ns[j % samplesPerPeriod];
+    const high = profile ? t >= dead && t < split : duty === 1;
+    const low = bridge && (profile ? t >= split + dead : !high);
+    const hsAge = high ? t - dead : (t < split ? period : 0) + t - split;
+    const lsAge = low ? t - split - dead : t;
+    const hs = profile?.sample(high, hsAge) ?? { v: high ? gate.drive : 0, i: 0 };
+    const ls = bridge && profile ? profile.sample(low, lsAge) : { v: low ? gate.drive : 0, i: 0 };
+    const {iFraction,vFraction} = switchingFractions(profile, high, hsAge, resistive);
+    const irr = recovery ? 2 * recovery.chargeNc / recovery.durationNs *
+      Math.max(0, 1 - Math.abs(2 * (t - recoveryStart) / recovery.durationNs - 1)) : 0;
+    const windingA = input.rl ? rlCurrent(input.rl,t*1e-9) : currentA;
+    const branchA = windingA*(input.rlShare ?? 1);
+    const load = input.rl ? branchA : resistive || (!bridge && !switching && !high) ? currentA * iFraction : currentA;
+    const id = branchA * iFraction + irr;
+    const idLow = id - load;
+    // Approximate diode/channel current sharing from the opposite gate voltage.
+    const share = !profile ? Number(low) : Math.min(1, Math.max(0, (ls.v - gate.threshold) / (gate.plateau - gate.threshold)));
+    const clamp = bridge && idLow < 0 ? (1 - share) * diodeV + share * Math.min(diodeV, -idLow * ron) : 0;
+    const freewheelV = input.rl && !bridge && branchA>0 ? diodeV : clamp;
+    const vds = (busV + freewheelV) * vFraction + (1 - vFraction) * branchA * ron;
+    const sample: Record<Signal, number> = {
+      PWM_HS: high ? gate.drive : 0, PWM_LS: low ? gate.drive : 0,
+      Vgs_HS: hs.v, Vgs_LS: ls.v, Ig_HS: hs.i, Ig_LS: ls.i,
+      Id_HS: id, Id_LS: idLow, Vds_HS: vds, Vds_LS: busV - vds,
+      Vsw: busV - vds, I_load: input.rl ? windingA : load, I_branch: branchA, I_rr: irr,
+      P_HS: id * vds, P_LS: idLow * (busV - vds),
+      P_overlap: (busV + (bridge && !input.rl ? clamp : 0)) * branchA * iFraction * vFraction,
+      DeadTime: Number(!high && !low),
+    };
+    for (const key of signals) data[key]![j] = sample[key];
+  }
+  const average = (key: Signal) => averagePower(time, data[key]!);
+  // Integrate only within each edge window, interpolating the boundary samples.
+  // At coarse fixed rates some area can spill outside these windows.
+  const splitW = { current: 0, voltage: 0 };
+  const power = data.P_overlap!;
+  for (const { startS, endS, edge } of markers) {
+    if (!edge) continue;
+    for (let i = 1; i <= samplesPerPeriod && time[i-1] < endS; i++) {
+      const a = Math.max(time[i-1], startS), b = Math.min(time[i], endS);
+      if (b <= a) continue;
+      const slope = (power[i] - power[i-1]) / (time[i] - time[i-1]);
+      const mean = power[i-1] + slope * ((a+b)/2 - time[i-1]);
+      splitW[edge] += mean * (b-a) / (period * 1e-9);
+    }
+  }
+  const audit = {
+    splitW,
+    overlapW: average('P_overlap'), highW: average('P_HS'), lowW: bridge ? average('P_LS') : null,
+    recoveryNc: average('I_rr') * period,
+  };
+  return {
+    time, traces, markers, warnings, audit, times: profile?.times, periodS: period * 1e-9,
+    metadata: { dataProvenance: 'simulated_switching', sourceModel: input.reference ? 'L1' : 'L2',
+      timebasePolicy: rateHz ? 'measured-clock' : 'adaptive-solver', sampleRate: rateHz ? 1e9 / dt : null } as const,
+  };
+}
+
+export type Capture = ReturnType<typeof simulate>;
+
+===== END FILE src/modules/mosSelector/waveform/engine.ts =====
+
+===== BEGIN FILE src/shared/modulation.ts =====
+export function computeDutySample(
+  angRad: number,
+  mNorm: number,
+  modulation: 'SVPWM' | 'DPWM1'
+): { da: number; db: number; dc: number } {
+  const vAmp = Math.min(1.0, Math.max(0.0, mNorm)) / Math.sqrt(3);
+  const twoPi3 = (2 * Math.PI) / 3;
+  const va = vAmp * Math.sin(angRad);
+  const vb = vAmp * Math.sin(angRad - twoPi3);
+  const vc = -(va + vb);
+
+  let vCm = 0;
+  if (modulation === 'DPWM1') {
+    if (vAmp > 1e-6) {
+      const aA = Math.abs(va);
+      const aB = Math.abs(vb);
+      const aC = Math.abs(vc);
+      let vDom = va;
+      if (aB >= aA && aB >= aC) vDom = vb;
+      else if (aC >= aA && aC >= aB) vDom = vc;
+      vCm = vDom >= 0 ? 0.5 - vDom : -0.5 - vDom;
+    }
+  } else {
+    const vMax = Math.max(va, vb, vc);
+    const vMin = Math.min(va, vb, vc);
+    vCm = -0.5 * (vMax + vMin);
+  }
+
+  const clamp01 = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
+  return {
+    da: clamp01(0.5 + va + vCm),
+    db: clamp01(0.5 + vb + vCm),
+    dc: clamp01(0.5 + vc + vCm),
+  };
+}
+export interface ModulationPoint { normalizedDepth:number; phaseOffsetDeg:number; mode:'SVPWM'|'DPWM1'; electricalHz?: number }
+export function localDutyPct(point:ModulationPoint,currentAngleDeg:number) {
+  return 100*computeDutySample((currentAngleDeg+point.phaseOffsetDeg)*Math.PI/180,point.normalizedDepth,point.mode).da;
+}
+
+===== END FILE src/shared/modulation.ts =====
+
+===== BEGIN FILE src/modules/mosSelector/sixSwitch.test.ts =====
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildOperatingPointSnapshotFromDyno,
+  previewDynoOperatingPointForMosConfig,
+} from '../../integration/dynoToMosBridge';
+import { DEFAULT_CONFIG as cfg, DEFAULT_DEVICES } from './presets';
+import { buildWavePacket } from './wavePush';
+import { convertWavePacketToScopeTab } from './scopePushBridge';
+import { defaultWaveOptions } from './mosWaveform';
+
+const dev = DEFAULT_DEVICES[0];
+const options = { ...defaultWaveOptions, overlay: false, six: true, angleDeg: 0 };
+test('Full electrical period: simultaneous sinusoidal A/B/C, device currents, phase reversal and scope view', () => {
+  for (const electricalHz of [100, -137]) {
+    const packet = buildWavePacket(dev, cfg, {
+      ...options,
+      fullElectricalCycle: true,
+      electricalHz,
+      model: electricalHz > 0 ? 'L1' : 'L2',
+      recovery: true,
+    });
+    const { capture, referenceOverlapW } = packet.runs[0];
+    const t = capture.time;
+    assert.ok(Math.abs(t[t.length - 1] - 1 / Math.abs(electricalHz)) < 1e-12);
+    assert.ok(Math.abs(capture.audit.overlapW / referenceOverlapW - 1) < 0.005);
+    assert.ok(capture.traces.every((tr) => tr.t === t));
+    const v = Object.fromEntries(capture.traces.map((tr) => [tr.name, tr.v]));
+    for (let j = 0; j < t.length; j++) {
+      assert.ok(!j || t[j] > t[j - 1]);
+      assert.ok(Math.abs(v.I_load_A[j] + v.I_load_B[j] + v.I_load_C[j]) < 1e-5);
+    }
+    for (const [k, p] of ['A', 'B', 'C'].entries()) {
+      const current = v['I_load_' + p];
+      const [h, l] = [p + 'H', p + 'L'];
+      const ih = v['Id_' + h],
+        il = v['Id_' + l],
+        vh = v['Vds_' + h],
+        vl = v['Vds_' + l],
+        ph = v['PWM_' + h],
+        pl = v['PWM_' + l];
+      let integral = 0;
+      for (let j = 0; j < t.length; j++) {
+        const expected = cfg.iload.typ * Math.SQRT2 * Math.sin(2 * Math.PI * (electricalHz * t[j] - k / 3));
+        assert.ok(Math.abs(current[j] - expected) < 1e-5);
+        assert.ok(Math.abs(ih[j] - il[j] - current[j]) < 1e-4);
+        assert.ok(Math.abs(vh[j] + vl[j] - cfg.vbus.typ) < 1e-4);
+        assert.ok(!ph[j] || !pl[j]);
+        if (j) integral += (current[j] ** 2 + current[j - 1] ** 2) * 0.5 * (t[j] - t[j - 1]);
+      }
+      assert.ok(Math.abs(Math.sqrt(integral / t[t.length - 1]) - cfg.iload.typ) < 1e-4);
+    }
+    const { tab } = convertWavePacketToScopeTab(packet);
+    const visible = Object.values(tab.channels).filter((c) => c.visible);
+    assert.deepEqual(
+      visible.map((c) => c.name),
+      ['I_load_A', 'I_load_B', 'I_load_C'],
+    );
+    assert.equal(new Set(visible.map((c) => c.color)).size, 3);
+    assert.equal(tab.separateView, false);
+    assert.equal(tab.activeChannelId, 'mos_i_load_a');
+  }
+});
+test('Dyno frequency reaches Push. Short PWM windows evolve continuously and explicit 0 Hz freezes the current', () => {
+  const snapshot = buildOperatingPointSnapshotFromDyno({
+    vBusV: 13.5,
+    iqPeakA: 50,
+    isStall: false,
+    rpm: 1500,
+    feHz: 100,
+    modDepthM: 0.4,
+    normalizedDepth: 0.65,
+    phiCmdDeg: 10,
+    fswKhz: 20,
+    tDeadNs: 500,
+    tAmbC: 25,
+  });
+  const { nextCfg } = previewDynoOperatingPointForMosConfig(snapshot, cfg);
+  const packet = buildWavePacket(dev, nextCfg, { ...options, cycles: 1 });
+  assert.equal(packet.options.electricalHz, 100);
+  const { traces } = packet.runs[0].capture;
+  const a = traces.find((t) => t.name === 'I_load_A')!;
+  assert.ok(new Set(a.v).size > 100);
+  assert.ok(Math.abs(a.v[a.v.length - 1] - 50 * Math.sin(Math.PI / 100)) < 0.0001);
+  const frozen = buildWavePacket(dev, nextCfg, { ...options, electricalHz: 0 });
+  assert.equal(new Set(frozen.runs[0].capture.traces.find((t) => t.name === 'I_load_B')!.v).size, 1);
+  for (const electricalHz of [0, 1])
+    assert.throws(
+      () => buildWavePacket(dev, nextCfg, { ...options, fullElectricalCycle: true, electricalHz }),
+      /完整电周期/,
+    );
+});
+test('DPWM1 clamping stays continuous, branch currents reflect parallel devices without scaling phase current', () => {
+  const packet = buildWavePacket(
+    dev,
+    { ...cfg, parallelCount: 2, dynoModulation: { normalizedDepth: 0.8, phaseOffsetDeg: 0, mode: 'DPWM1' } },
+    { ...options, angleDeg: 90, electricalHz: 100 },
+  );
+  const v = Object.fromEntries(packet.runs[0].capture.traces.map((tr) => [tr.name, tr.v]));
+  assert.ok(v.PWM_AH.every((x) => x > 0));
+  assert.ok(v.DeadTime_A.every((x) => x === 0));
+  assert.ok(Math.abs(v.I_load_A[0] - Math.SQRT2 * cfg.iload.typ) < 1e-5);
+  assert.ok(
+    v.I_load_A.every(
+      (x, j) => Math.abs(x / 2 - v.I_branch_A[j]) < 1e-5 && Math.abs(x / 2 - v.Id_AH[j] + v.Id_AL[j]) < 1e-5,
+    ),
+  );
+});
+
+===== END FILE src/modules/mosSelector/sixSwitch.test.ts =====
+
