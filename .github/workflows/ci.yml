@@ -1,81 +1,51 @@
-name: Build Windows Portable EXE (No Admin)
+name: CI
 
 on:
-  workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    branches: ['**']
+  pull_request:
 
-permissions:
-  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-windows-portable:
-    runs-on: windows-latest
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          targets: x86_64-pc-windows-msvc
+          python-version: '3.12'
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 'src-tauri -> target'
-
-      - name: Install npm dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Run regression tests
+      - name: Check Python bundle sync
+        run: npm run check:python
+
+      - name: TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Run unit & Python parity tests
         run: npm test
 
-      - name: Ensure Tauri Windows icons exist
-        run: node scripts/generate-tauri-icons.mjs
-
-      - name: Build single-file portable Windows executable (Tauri v2 --no-bundle)
-        shell: pwsh
-        run: |
-          npx --yes @tauri-apps/cli@^2 build --no-bundle
-
-      - name: Assemble portable ZIP package (zero admin rights)
-        shell: pwsh
-        run: |
-          $outDir = "release-windows-portable"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $srcExe = "src-tauri\target\release\wave-test-pro.exe"
-          if (-not (Test-Path $srcExe)) {
-            throw "Expected portable executable not found at $srcExe"
-          }
-          Copy-Item $srcExe "$outDir\WAVE-Test-Pro.exe" -Force
-          @"
-          WAVE-Test Pro — Windows 绿色免安装便携版
-          ========================================
-
-          1. 无需管理员权限，无需安装，直接双击 WAVE-Test-Pro.exe 即可运行。
-          2. 依赖系统内置 Microsoft Edge WebView2 运行时（Windows 10/11 默认已自带）。
-          3. 性能加速特性：
-             - WebGL2 GPU 硬件加速多通道波形渲染（ANGLE/DirectX 11/12）
-             - Rust 原生 memmap2 + rayon 多核并行解析超大 LTspice .raw 二进制文件
-             - 内联 Web Worker 后台多线程计算，不卡界面
-          "@ | Set-Content -Path "$outDir\使用说明.txt" -Encoding UTF8
-
-          Compress-Archive -Path "$outDir\WAVE-Test-Pro.exe", "$outDir\使用说明.txt" `
-            -DestinationPath "$outDir\WAVE-Test-Pro-Windows-Portable-x64.zip" -Force
-
-      - name: Upload Windows Portable EXE Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: WAVE-Test-Pro-Windows-Portable-x64
-          path: |
-            release-windows-portable/WAVE-Test-Pro.exe
-            release-windows-portable/WAVE-Test-Pro-Windows-Portable-x64.zip
-          retention-days: 30
+      - name: Build web chunks & standalone HTML
+        run: npm run build
