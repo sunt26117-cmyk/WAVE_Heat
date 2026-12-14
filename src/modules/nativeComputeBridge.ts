@@ -362,7 +362,14 @@ export async function analyzeMosWaveformLossAccelerated(
   const result = analyzeMosWaveformLoss(vgsCh, vdsCh, effectiveIds, effectiveOpts);
 
   // If many switching events exist inside Tauri EXE, cross-verify & refine batch window integrals in Rust rayon
-  if (isTauriDesktop() && result.valid && result.events.length >= 8 && result.time.length >= 4000) {
+  if (
+    isTauriDesktop() &&
+    result.valid &&
+    result.detectedPolarity !== 'pmos' &&
+    !result.isContinuousStaticOn &&
+    result.events.length >= 8 &&
+    result.time.length >= 4000
+  ) {
     try {
       const batchRes = await runNativeBatchSwitchingWindows({
         time: result.time,

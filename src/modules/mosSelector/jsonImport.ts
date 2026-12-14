@@ -1,4 +1,9 @@
 import type { MosfetDevice, RdsOnPoint, RdsTempPoint, TripletValue } from './types';
+import {
+  isPmosDevice,
+  normalizeChannelType,
+  normalizeMagnitudeTriplet,
+} from './polarity';
 
 export interface ParseResult {
   devices: MosfetDevice[];
@@ -71,11 +76,12 @@ function normalizeRdsTable(raw: unknown): RdsOnPoint[] {
   const rows: RdsOnPoint[] = [];
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
-    const vgs = toNumOrNull(pickKey(entry, ['vgs_V', 'vgs', 'Vgs']));
-    if (vgs === null) continue;
+    const rawVgs = toNumOrNull(pickKey(entry, ['vgs_V', 'vgs', 'Vgs']));
+    if (rawVgs === null) continue;
+    const rawId = toNumOrNull(pickKey(entry, ['id_test_A', 'id_A', 'id_test', 'id']));
     rows.push({
-      vgs_V: vgs,
-      id_test_A: toNumOrNull(pickKey(entry, ['id_test_A', 'id_A', 'id_test', 'id'])),
+      vgs_V: Math.abs(rawVgs),
+      id_test_A: rawId !== null ? Math.abs(rawId) : null,
       tj_test_C: toNumOrNull(pickKey(entry, ['tj_test_C', 'tj_C', 'tj_test', 'tj'])) ?? 25,
       min_mOhm: toNumOrNull(pickKey(entry, ['min_mOhm', 'min'])),
       typ_mOhm: toNumOrNull(pickKey(entry, ['typ_mOhm', 'typ'])),
@@ -107,6 +113,7 @@ export function collectMissingDeviceFields(mos: MosfetDevice): string[] {
   const s = mos.static_params;
   const d = mos.dynamic_params;
   const b = mos.body_diode;
+  const pmos = isPmosDevice(mos);
 
   if (!Array.isArray(s?.rds_on_table) || s.rds_on_table.length === 0) {
     missing.push('static_params.rds_on_table');
@@ -116,6 +123,12 @@ export function collectMissingDeviceFields(mos: MosfetDevice): string[] {
   }
   if (!hasAnyTripletValue(s?.vgs_th_V)) missing.push('static_params.vgs_th_V');
   if (toNumOrNull(s?.vgs_th_temp_coeff_mV_C) === null) missing.push('static_params.vgs_th_temp_coeff_mV_C');
+
+  // PMOS 仅用于 100% 直通/防反接开关，不考核开关动态电荷与体二极管反向恢复缺失项
+  if (pmos) {
+    return missing;
+  }
+
   if (!hasAnyTripletValue(s?.vgs_plateau_V)) missing.push('static_params.vgs_plateau_V');
   if (!hasAnyTripletValue(s?.rg_int_Ohm)) missing.push('static_params.rg_int_Ohm');
 
@@ -142,6 +155,10 @@ export function collectMissingDeviceFields(mos: MosfetDevice): string[] {
   return missing;
 }
 
+function absOrNull(n: number | null): number | null {
+  return n !== null ? Math.abs(n) : null;
+}
+
 export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
   const rawMeta = isRecord(raw.meta) ? raw.meta : {};
   const rawStatic = isRecord(raw.static_params) ? raw.static_params : {};
@@ -151,8 +168,24 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
   const rawDiodeCond = isRecord(rawDiode.test_cond) ? rawDiode.test_cond : undefined;
   const rawAudit = isRecord(raw.extraction_audit) ? raw.extraction_audit : {};
 
-  const vdsMax = toNumOrNull(pickKey(rawMeta, ['vds_max_V', 'vds_max', 'bvdss_V', 'vds'])) ?? 40;
-  const idMax = toNumOrNull(pickKey(rawMeta, ['id_max_25C_A', 'id_max_A', 'id_25C_A', 'id_max']));
+  const rawVdsMax = toNumOrNull(pickKey(rawMeta, ['vds_max_V', 'vds_max', 'bvdss_V', 'vds']));
+  const rawChannelStr =
+    typeof rawMeta.channel_type === 'string'
+      ? rawMeta.channel_type.trim()
+      : typeof raw.channel_type === 'string'
+        ? raw.channel_type.trim()
+        : '';
+  const channelType = normalizeChannelType(rawChannelStr, rawVdsMax);
+  const isPmos = channelType === 'P-Channel';
+
+  const vdsMaxAbs = rawVdsMax !== null && Math.abs(rawVdsMax) > 0 ? Math.abs(rawVdsMax) : 40;
+  const rawVgsMax = toNumOrNull(
+    pickKey(rawMeta, ['vgs_max_V', 'vgs_max', 'vgss_max_V', 'vgs_abs_max_V']),
+  );
+  const vgsMaxAbs = rawVgsMax !== null && Math.abs(rawVgsMax) > 0 ? Math.abs(rawVgsMax) : undefined;
+  const rawIdMax = toNumOrNull(pickKey(rawMeta, ['id_max_25C_A', 'id_max_A', 'id_25C_A', 'id_max']));
+  const idMaxAbs = rawIdMax !== null ? Math.abs(rawIdMax) : undefined;
+
   const rawAec = pickKey(rawMeta, ['aec_q101', 'aecQ101']);
   const aecQ101 =
     typeof rawAec === 'boolean'
@@ -170,6 +203,17 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
     pickKey(rawMeta, ['part_number', 'partNumber', 'part', 'name']) ?? topPartNumber ?? '',
   ).trim();
 
+  const rawVthTc = toNumOrNull(
+    pickKey(rawStatic, ['vgs_th_temp_coeff_mV_C', 'vth_tc_mV_C', 'vgs_th_tc']),
+  );
+  // PMOS 规格书若按代数符号把 |Vth| 随温度下降写成正数（如 +4.5 mV/°C），统一归算为幅值负温漂
+  const vthTcNorm = isPmos && rawVthTc !== null && rawVthTc > 0 ? -rawVthTc : rawVthTc;
+
+  const rawVsdTc = toNumOrNull(
+    pickKey(rawDiode, ['vsd_temp_coeff_mV_C', 'vsd_tc_mV_C', 'vsd_tc']),
+  );
+  const vsdTcNorm = isPmos && rawVsdTc !== null && rawVsdTc > 0 ? -rawVsdTc : rawVsdTc;
+
   return {
     schema_version: typeof raw.schema_version === 'string' ? raw.schema_version : '2.0.0',
     meta: {
@@ -186,53 +230,63 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
           : typeof raw.package === 'string'
             ? raw.package.trim()
             : undefined,
-      channel_type:
-        typeof rawMeta.channel_type === 'string' ? rawMeta.channel_type.trim() : 'N-Channel',
-      vds_max_V: vdsMax > 0 ? vdsMax : 40,
-      id_max_25C_A: idMax !== null ? idMax : undefined,
+      channel_type: channelType,
+      vds_max_V: vdsMaxAbs,
+      vgs_max_V: vgsMaxAbs,
+      id_max_25C_A: idMaxAbs,
       aec_q101: aecQ101,
     },
     static_params: {
       rds_on_table: normalizeRdsTable(pickKey(rawStatic, ['rds_on_table', 'rds_table'])),
       rds_temp_curve: normalizeTempCurve(pickKey(rawStatic, ['rds_temp_curve', 'temp_curve'])),
-      vgs_th_V: normalizeTriplet(pickKey(rawStatic, ['vgs_th_V', 'vgs_th', 'vth_V', 'vth'])),
-      vgs_th_temp_coeff_mV_C: toNumOrNull(
-        pickKey(rawStatic, ['vgs_th_temp_coeff_mV_C', 'vth_tc_mV_C', 'vgs_th_tc']),
+      vgs_th_V: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawStatic, ['vgs_th_V', 'vgs_th', 'vth_V', 'vth'])),
       ),
-      vgs_plateau_V: normalizeTriplet(
-        pickKey(rawStatic, ['vgs_plateau_V', 'vgs_pl_V', 'vpl_V', 'vgs_plateau']),
+      vgs_th_temp_coeff_mV_C: vthTcNorm,
+      vgs_plateau_V: normalizeMagnitudeTriplet(
+        normalizeTriplet(
+          pickKey(rawStatic, ['vgs_plateau_V', 'vgs_pl_V', 'vpl_V', 'vgs_plateau']),
+        ),
       ),
-      rg_int_Ohm: normalizeTriplet(pickKey(rawStatic, ['rg_int_Ohm', 'rg_Ohm', 'rg_int', 'rg'])),
+      rg_int_Ohm: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawStatic, ['rg_int_Ohm', 'rg_Ohm', 'rg_int', 'rg'])),
+      ),
     },
     dynamic_params: {
       test_cond: {
-        vds_V: toNumOrNull(pickKey(rawDynCond, ['vds_V', 'vds', 'Vds'])),
-        id_A: toNumOrNull(pickKey(rawDynCond, ['id_A', 'id', 'Id'])),
-        vgs_V: toNumOrNull(pickKey(rawDynCond, ['vgs_V', 'vgs', 'Vgs'])),
+        vds_V: absOrNull(toNumOrNull(pickKey(rawDynCond, ['vds_V', 'vds', 'Vds']))),
+        id_A: absOrNull(toNumOrNull(pickKey(rawDynCond, ['id_A', 'id', 'Id']))),
+        vgs_V: absOrNull(toNumOrNull(pickKey(rawDynCond, ['vgs_V', 'vgs', 'Vgs']))),
       },
-      qg_total_nC: normalizeTriplet(pickKey(rawDyn, ['qg_total_nC', 'qg_nC', 'qg_total', 'qg'])),
-      qgs_nC: normalizeTriplet(pickKey(rawDyn, ['qgs_nC', 'qgs'])),
-      qgs2_nC: normalizeTriplet(pickKey(rawDyn, ['qgs2_nC', 'qgs2'])),
-      qgd_nC: normalizeTriplet(pickKey(rawDyn, ['qgd_nC', 'qgd'])),
-      qoss_nC: normalizeTriplet(pickKey(rawDyn, ['qoss_nC', 'qoss'])),
-      ciss_pF: normalizeTriplet(pickKey(rawDyn, ['ciss_pF', 'ciss'])),
-      coss_pF: normalizeTriplet(pickKey(rawDyn, ['coss_pF', 'coss'])),
-      crss_pF: normalizeTriplet(pickKey(rawDyn, ['crss_pF', 'crss'])),
-      td_on_ns: normalizeTriplet(pickKey(rawDyn, ['td_on_ns', 'td_on', 'tdon_ns'])),
-      td_off_ns: normalizeTriplet(pickKey(rawDyn, ['td_off_ns', 'td_off', 'tdoff_ns'])),
+      qg_total_nC: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawDyn, ['qg_total_nC', 'qg_nC', 'qg_total', 'qg'])),
+      ),
+      qgs_nC: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['qgs_nC', 'qgs']))),
+      qgs2_nC: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['qgs2_nC', 'qgs2']))),
+      qgd_nC: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['qgd_nC', 'qgd']))),
+      qoss_nC: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['qoss_nC', 'qoss']))),
+      ciss_pF: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['ciss_pF', 'ciss']))),
+      coss_pF: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['coss_pF', 'coss']))),
+      crss_pF: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDyn, ['crss_pF', 'crss']))),
+      td_on_ns: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawDyn, ['td_on_ns', 'td_on', 'tdon_ns'])),
+      ),
+      td_off_ns: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawDyn, ['td_off_ns', 'td_off', 'tdoff_ns'])),
+      ),
     },
     body_diode: {
       test_cond: {
-        if_A: toNumOrNull(pickKey(rawDiodeCond, ['if_A', 'if', 'If', 'is_A'])),
-        didt_A_us: toNumOrNull(pickKey(rawDiodeCond, ['didt_A_us', 'didt', 'di_dt'])),
-        vr_V: toNumOrNull(pickKey(rawDiodeCond, ['vr_V', 'vr', 'Vr', 'vrr_V'])),
+        if_A: absOrNull(toNumOrNull(pickKey(rawDiodeCond, ['if_A', 'if', 'If', 'is_A']))),
+        didt_A_us: absOrNull(toNumOrNull(pickKey(rawDiodeCond, ['didt_A_us', 'didt', 'di_dt']))),
+        vr_V: absOrNull(toNumOrNull(pickKey(rawDiodeCond, ['vr_V', 'vr', 'Vr', 'vrr_V']))),
       },
-      vsd_V: normalizeTriplet(pickKey(rawDiode, ['vsd_V', 'vsd', 'vf_V'])),
-      vsd_temp_coeff_mV_C: toNumOrNull(
-        pickKey(rawDiode, ['vsd_temp_coeff_mV_C', 'vsd_tc_mV_C', 'vsd_tc']),
+      vsd_V: normalizeMagnitudeTriplet(
+        normalizeTriplet(pickKey(rawDiode, ['vsd_V', 'vsd', 'vf_V'])),
       ),
-      trr_ns: normalizeTriplet(pickKey(rawDiode, ['trr_ns', 'trr'])),
-      qrr_nC: normalizeTriplet(pickKey(rawDiode, ['qrr_nC', 'qrr'])),
+      vsd_temp_coeff_mV_C: vsdTcNorm,
+      trr_ns: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDiode, ['trr_ns', 'trr']))),
+      qrr_nC: normalizeMagnitudeTriplet(normalizeTriplet(pickKey(rawDiode, ['qrr_nC', 'qrr']))),
     },
     extraction_audit: {
       source_pdf_name:

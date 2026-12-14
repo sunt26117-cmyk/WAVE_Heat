@@ -1,12 +1,14 @@
 import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
+import { DEFAULT_VGS_CLAMP_ZENER, isPmosDevice, resolveEffectiveVgsBounds } from '../../modules/mosSelector/polarity';
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, Play, RotateCcw, Save, Trash2 } from 'lucide-react';
-import type { AutomotivePreset, OperatingConfig, SavedConfigPreset } from '../../modules/mosSelector/types';
+import type { AutomotivePreset, MosfetDevice, OperatingConfig, SavedConfigPreset } from '../../modules/mosSelector/types';
 import { AUTOMOTIVE_PRESETS } from '../../modules/mosSelector/presets';
 import { BoundedParamRow } from './BoundedParamRow';
 
 interface ConfigSidebarProps {
   cfg: OperatingConfig;
+  activeDevice?: MosfetDevice;
   activePresetId: string | null;
   savedConfigs: SavedConfigPreset[];
   activeSavedConfigId: string | null;
@@ -75,6 +77,7 @@ function ScalarField({
 
 export function ConfigSidebar({
   cfg,
+  activeDevice,
   activePresetId,
   savedConfigs,
   activeSavedConfigId,
@@ -94,6 +97,8 @@ export function ConfigSidebar({
   const isThreePhase = cfg.topology === 'THREE_PHASE_SVPWM';
   const isHalfBridge = cfg.topology === 'HALF_BRIDGE_SYNC';
   const isSingle = cfg.topology === 'SINGLE_SWITCH';
+  const isActivePmos = activeDevice ? isPmosDevice(activeDevice) : false;
+  const effVgs = resolveEffectiveVgsBounds(cfg);
 
   const currentSelectValue = activeSavedConfigId
     ? `saved:${activeSavedConfigId}`
@@ -483,34 +488,119 @@ export function ConfigSidebar({
         )}
       </div>
 
-      {/* 栅极驱动参数（全参数 Min/Typ/Max） */}
+      {/* 栅极驱动参数（支持手动 |Vgs| 与 Vbus 钳位联动） */}
       <div className="p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-fg">栅极驱动电路参数</h2>
-          <select
-            id="cfg_driveMode"
-            aria-label="驱动模式"
-            value={cfg.driveMode}
-            onChange={(e) => onChange({ driveMode: e.target.value as OperatingConfig['driveMode'] })}
-            className="rounded-md border border-line-strong bg-elevated px-2 py-1 text-[11.5px] text-fg focus:border-accent focus:outline-none"
-          >
-            <option value="CC">恒流预驱 (Idrive)</option>
-            <option value="VR">电压源 + 电阻</option>
-          </select>
+          {isStatic ? (
+            <span className="font-mono text-[11px] text-fg-muted">
+              直通模式 · 仅需 |Vgs|
+            </span>
+          ) : (
+            <select
+              id="cfg_driveMode"
+              aria-label="驱动模式"
+              value={cfg.driveMode}
+              onChange={(e) => onChange({ driveMode: e.target.value as OperatingConfig['driveMode'] })}
+              className="rounded-md border border-line-strong bg-elevated px-2 py-1 text-[11.5px] text-fg focus:border-accent focus:outline-none"
+            >
+              <option value="CC">恒流预驱 (Idrive)</option>
+              <option value="VR">电压源 + 电阻</option>
+            </select>
+          )}
         </div>
 
-        <BoundedParamRow
-          idPrefix="cfg_vgs"
-          label="驱动电压 Vgs"
-          unit="V"
-          step="any"
-          minBound={0}
-          maxBound={30}
-          value={cfg.vgs}
-          onChange={(vgs) => onChange({ vgs })}
-        />
+        {/* |Vgs| 来源模式切换：手动输入 vs 随 Vbus 稳压管钳位联动 */}
+        <div
+          role="group"
+          aria-label="栅极驱动电压来源模式"
+          className="grid grid-cols-2 gap-1 p-0.5 bg-well rounded-md border border-line"
+        >
+          {(
+            [
+              ['MANUAL', '手动输入 |Vgs|'],
+              ['VBUS_CLAMP', '随 Vbus 钳位联动'],
+            ] as const
+          ).map(([mode, label]) => {
+            const active = cfg.vgsDriveMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                id={`btn_vgs_mode_${mode.toLowerCase()}`}
+                aria-pressed={active}
+                onClick={() => onChange({ vgsDriveMode: mode })}
+                className={`px-2 py-1 text-[11.5px] font-medium rounded-sm transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-elevated text-fg font-semibold border border-line-strong'
+                    : 'text-fg-secondary hover:text-fg border border-transparent'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
 
-        {cfg.driveMode === 'CC' ? (
+        {cfg.vgsDriveMode === 'MANUAL' ? (
+          <BoundedParamRow
+            idPrefix="cfg_vgs"
+            label={isActivePmos ? '栅极驱动幅值 |Vgs|' : '驱动电压 |Vgs|'}
+            unit="V"
+            step="any"
+            minBound={0}
+            maxBound={30}
+            hint={isActivePmos ? '按正幅值输入（如 10V 代表 PMOS Vgs = -10V）' : undefined}
+            value={cfg.vgs}
+            onChange={(vgs) => onChange({ vgs })}
+          />
+        ) : (
+          <div className="space-y-2.5">
+            <BoundedParamRow
+              idPrefix="cfg_vgsClampZener"
+              label="稳压管钳位 |V_zener|"
+              unit="V"
+              step="any"
+              minBound={1}
+              maxBound={30}
+              hint="PMOS 栅源间稳压管/齐纳钳位电压（按正幅值）"
+              value={cfg.vgsClampZener ?? DEFAULT_VGS_CLAMP_ZENER}
+              onChange={(vgsClampZener) => onChange({ vgsClampZener })}
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <ScalarField
+                id="cfg_vgsClampDropV"
+                label="下拉压降 V_drop"
+                unit="V"
+                step={0.1}
+                min={0}
+                max={10}
+                value={cfg.vgsClampDropV ?? 0.3}
+                onChange={(v) => onChange({ vgsClampDropV: Math.max(0, v) })}
+              />
+              <ScalarField
+                id="cfg_vgsClampDivider"
+                label="分压系数 k_div"
+                unit="×"
+                step={0.05}
+                min={0.1}
+                max={1}
+                value={cfg.vgsClampDivider ?? 1.0}
+                onChange={(v) => onChange({ vgsClampDivider: Math.min(1, Math.max(0.05, v)) })}
+              />
+            </div>
+            <div className="rounded-sm border border-line bg-panel px-2.5 py-2 space-y-1 font-mono text-[11px] tabular-nums">
+              <div className="text-fg font-medium">
+                生效 |Vgs|：Min {effVgs.min.toFixed(2)}V · Typ {effVgs.typ.toFixed(2)}V · Max {effVgs.max.toFixed(2)}V
+              </div>
+              <div className="text-[10.5px] text-fg-muted leading-snug">
+                冷启动 Vbus_min={cfg.vbus.min}V {effVgs.minClamped ? '→ 钳位主导' : '→ 母线欠压限幅'} · 高母线峰值 {effVgs.peakAtVbusMax.toFixed(2)}V
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!isStatic && (cfg.driveMode === 'CC' ? (
           <div className="space-y-3">
             <BoundedParamRow
               idPrefix="cfg_iSource"
@@ -594,7 +684,7 @@ export function ConfigSidebar({
               onChange={(rDrvOff) => onChange({ rDrvOff })}
             />
           </div>
-        )}
+        ))}
       </div>
 
       {/* 固定结温 Tj（Min/Typ/Max）与缺失兜底系数 */}

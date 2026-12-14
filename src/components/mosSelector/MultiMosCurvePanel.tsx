@@ -350,7 +350,9 @@ export function MultiMosCurvePanel({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showDataTable, setShowDataTable] = useState(false);
 
-  const metricKey = getMetricKey(channel, steadyMode);
+  const isStaticTopo = committedCfg.topology === 'STATIC_SWITCH';
+  const effectiveSteadyMode: SteadyMode = isStaticTopo ? 'bypass' : steadyMode;
+  const metricKey = getMetricKey(channel, effectiveSteadyMode);
   const { currents, series25, series125 } = dualSweep;
 
   // 共享 Y 轴上限（确保 25°C 与 125°C 同标尺直觉对比温升带来的功耗放大）
@@ -394,7 +396,7 @@ export function MultiMosCurvePanel({
 
   const channelLabel =
     channel === 'min' ? 'Min 最小' : channel === 'typ' ? 'Typ 典型' : 'Max 最劣 (WCCA)';
-  const modeLabel = steadyMode === 'bypass' ? '100% 直通' : 'PWM 稳态';
+  const modeLabel = effectiveSteadyMode === 'bypass' ? '100% 直通' : 'PWM 稳态';
   const hoveredI = hoverIdx !== null && hoverIdx < currents.length ? currents[hoverIdx] : null;
 
   return (
@@ -569,32 +571,34 @@ export function MultiMosCurvePanel({
             ))}
           </div>
 
-          <div
-            role="group"
-            aria-label="稳态损耗模式"
-            className="flex items-center p-0.5 bg-well rounded-md border border-line"
-          >
-            {(
-              [
-                ['pwm', 'PWM 稳态'],
-                ['bypass', '100% 直通'],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                aria-pressed={steadyMode === k}
-                onClick={() => setSteadyMode(k)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
-                  steadyMode === k
-                    ? 'bg-elevated text-fg shadow-xs font-semibold'
-                    : 'text-fg-secondary hover:text-fg'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {!isStaticTopo && (
+            <div
+              role="group"
+              aria-label="稳态损耗模式"
+              className="flex items-center p-0.5 bg-well rounded-md border border-line"
+            >
+              {(
+                [
+                  ['pwm', 'PWM 稳态'],
+                  ['bypass', '100% 直通'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={effectiveSteadyMode === k}
+                  onClick={() => setSteadyMode(k)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                    effectiveSteadyMode === k
+                      ? 'bg-elevated text-fg shadow-xs font-semibold'
+                      : 'text-fg-secondary hover:text-fg'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

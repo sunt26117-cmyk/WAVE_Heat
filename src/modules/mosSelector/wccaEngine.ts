@@ -1,5 +1,11 @@
 import { solveRl, dutyForCurrent, integrateRlWindow, usesRl, type RlCycle, type RlInput } from './physics/steadyRl';
 import { gateRamp } from './physics/gateRamp';
+import {
+  formatSignedRating,
+  isPmosDevice,
+  normalizeMagnitudeTriplet,
+  resolveEffectiveVgsBounds,
+} from './polarity';
 import type {
   AutomotiveDeratingCheck,
   CalculationStep,
@@ -73,20 +79,24 @@ export function resolveMosParams(
   const s = mos.static_params || { rds_on_table: [] };
   const d = mos.dynamic_params || {};
   const b = mos.body_diode || {};
+  const pmos = isPmosDevice(mos);
   const fMax = Math.max(1, cfg.maxFallback);
   const fMin = Math.min(1, Math.max(0.1, cfg.minFallback));
 
-  const vth = resolveTriplet(s.vgs_th_V, 1.25, 0.75, 2.0);
-  const vplRawTyp =
-    s.vgs_plateau_V && isNum(s.vgs_plateau_V.typ) ? s.vgs_plateau_V.typ : null;
+  const vthNorm = normalizeMagnitudeTriplet(s.vgs_th_V);
+  const vplNorm = normalizeMagnitudeTriplet(s.vgs_plateau_V);
+  const vsdNorm = normalizeMagnitudeTriplet(b.vsd_V);
+
+  const vth = resolveTriplet(vthNorm, 1.25, 0.75, 2.0);
+  const vplRawTyp = isNum(vplNorm.typ) ? vplNorm.typ : null;
   const vplFallbackTyp = vth.typ !== null ? vth.typ + 1.2 : 3.2;
-  const vpl = resolveTriplet(s.vgs_plateau_V, 1.2, 0.85, vplFallbackTyp);
+  const vpl = resolveTriplet(vplNorm, 1.2, 0.85, vplFallbackTyp);
   if (vplRawTyp === null) vpl.srcTyp = 'derived';
 
-  const rgInt = resolveTriplet(s.rg_int_Ohm, fMax, fMin, 1.5);
-  const qg = resolveTriplet(d.qg_total_nC, fMax, fMin, null);
+  const rgInt = resolveTriplet(normalizeMagnitudeTriplet(s.rg_int_Ohm), fMax, fMin, 1.5);
+  const qg = resolveTriplet(normalizeMagnitudeTriplet(d.qg_total_nC), fMax, fMin, null);
   const qgs = resolveTriplet(
-    d.qgs_nC,
+    normalizeMagnitudeTriplet(d.qgs_nC),
     fMax,
     fMin,
     qg.typ !== null ? qg.typ * 0.25 : null,
@@ -101,29 +111,34 @@ export function resolveMosParams(
       qgs2DerivedTyp = qgs.typ * 0.45;
     }
   }
-  const qgs2 = resolveTriplet(d.qgs2_nC, fMax, fMin, qgs2DerivedTyp);
-  const qgd = resolveTriplet(d.qgd_nC, fMax, fMin, null);
+  const qgs2 = resolveTriplet(normalizeMagnitudeTriplet(d.qgs2_nC), fMax, fMin, qgs2DerivedTyp);
+  const qgd = resolveTriplet(normalizeMagnitudeTriplet(d.qgd_nC), fMax, fMin, null);
   // Qoss / Qrr 保持 null 兜底，严格区分“参数缺失未计入”与“已知为 0”
-  const qoss = resolveTriplet(d.qoss_nC, fMax, fMin, null);
-  const ciss = resolveTriplet(d.ciss_pF, fMax, fMin, null);
-  const coss = resolveTriplet(d.coss_pF, fMax, fMin, null);
-  const crss = resolveTriplet(d.crss_pF, fMax, fMin, null);
-  const tdOn = resolveTriplet(d.td_on_ns, fMax, 0.5, 10);
-  const tdOff = resolveTriplet(d.td_off_ns, fMax, fMin, 30);
+  const qoss = resolveTriplet(normalizeMagnitudeTriplet(d.qoss_nC), fMax, fMin, null);
+  const ciss = resolveTriplet(normalizeMagnitudeTriplet(d.ciss_pF), fMax, fMin, null);
+  const coss = resolveTriplet(normalizeMagnitudeTriplet(d.coss_pF), fMax, fMin, null);
+  const crss = resolveTriplet(normalizeMagnitudeTriplet(d.crss_pF), fMax, fMin, null);
+  const tdOn = resolveTriplet(normalizeMagnitudeTriplet(d.td_on_ns), fMax, 0.5, 10);
+  const tdOff = resolveTriplet(normalizeMagnitudeTriplet(d.td_off_ns), fMax, fMin, 30);
 
-  const vsd = resolveTriplet(b.vsd_V, 1.25, 0.8, 0.9);
-  const qrr = resolveTriplet(b.qrr_nC, fMax, fMin, null);
-  const trr = resolveTriplet(b.trr_ns, fMax, fMin, null);
+  const vsd = resolveTriplet(vsdNorm, 1.25, 0.8, 0.9);
+  const qrr = resolveTriplet(normalizeMagnitudeTriplet(b.qrr_nC), fMax, fMin, null);
+  const trr = resolveTriplet(normalizeMagnitudeTriplet(b.trr_ns), fMax, fMin, null);
 
-  const vthTc = isNum(s.vgs_th_temp_coeff_mV_C) ? s.vgs_th_temp_coeff_mV_C : -4.5;
-  const vsdTc = isNum(b.vsd_temp_coeff_mV_C) ? b.vsd_temp_coeff_mV_C : -1.8;
+  const rawVthTc = isNum(s.vgs_th_temp_coeff_mV_C) ? s.vgs_th_temp_coeff_mV_C : null;
+  const vthTc = rawVthTc !== null ? (pmos && rawVthTc > 0 ? -rawVthTc : rawVthTc) : -4.5;
+  const rawVsdTc = isNum(b.vsd_temp_coeff_mV_C) ? b.vsd_temp_coeff_mV_C : null;
+  const vsdTc = rawVsdTc !== null ? (pmos && rawVsdTc > 0 ? -rawVsdTc : rawVsdTc) : -1.8;
 
   const missingCritical: string[] = [];
   if (!Array.isArray(s.rds_on_table) || s.rds_on_table.length === 0) {
     missingCritical.push('static_params.rds_on_table');
   }
-  if (qgd.typ === null) missingCritical.push('dynamic_params.qgd_nC');
-  if (qg.typ === null) missingCritical.push('dynamic_params.qg_total_nC');
+  // PMOS 仅支持 100% 直通/防反接评估，不要求填写 Qg / Qgd 等 PWM 动态开关参数
+  if (!pmos) {
+    if (qgd.typ === null) missingCritical.push('dynamic_params.qgd_nC');
+    if (qg.typ === null) missingCritical.push('dynamic_params.qg_total_nC');
+  }
 
   return {
     vth,
@@ -144,16 +159,28 @@ export function resolveMosParams(
     trr,
     vthTc,
     vsdTc,
-    vthTcSrc: isNum(s.vgs_th_temp_coeff_mV_C) ? 'orig' : 'derived',
-    vsdTcSrc: isNum(b.vsd_temp_coeff_mV_C) ? 'orig' : 'derived',
+    vthTcSrc: rawVthTc !== null ? 'orig' : 'derived',
+    vsdTcSrc: rawVsdTc !== null ? 'orig' : 'derived',
     hasTempCurve: Array.isArray(s.rds_temp_curve) && s.rds_temp_curve.length >= 2,
     testCondDyn: {
-      vds_V: d.test_cond && isNum(d.test_cond.vds_V) && d.test_cond.vds_V > 0 ? d.test_cond.vds_V : 20,
-      id_A: d.test_cond && isNum(d.test_cond.id_A) && d.test_cond.id_A > 0 ? d.test_cond.id_A : 50,
-      vgs_V: d.test_cond && isNum(d.test_cond.vgs_V) && d.test_cond.vgs_V > 0 ? d.test_cond.vgs_V : 10,
+      vds_V:
+        d.test_cond && isNum(d.test_cond.vds_V) && Math.abs(d.test_cond.vds_V) > 0
+          ? Math.abs(d.test_cond.vds_V)
+          : 20,
+      id_A:
+        d.test_cond && isNum(d.test_cond.id_A) && Math.abs(d.test_cond.id_A) > 0
+          ? Math.abs(d.test_cond.id_A)
+          : 50,
+      vgs_V:
+        d.test_cond && isNum(d.test_cond.vgs_V) && Math.abs(d.test_cond.vgs_V) > 0
+          ? Math.abs(d.test_cond.vgs_V)
+          : 10,
     },
     testCondDiode: {
-      if_A: b.test_cond && isNum(b.test_cond.if_A) && b.test_cond.if_A > 0 ? b.test_cond.if_A : 50,
+      if_A:
+        b.test_cond && isNum(b.test_cond.if_A) && Math.abs(b.test_cond.if_A) > 0
+          ? Math.abs(b.test_cond.if_A)
+          : 50,
     },
     missingCritical,
   };
@@ -241,6 +268,7 @@ export function interpRdsAtTjMOhm(
   methodDesc: string;
   hasNon25TestRows: boolean;
 } {
+  const absVgs = Math.abs(vgs);
   const kTargetObj = interpTempFactor(tempCurve, tj);
   const k25Obj = interpTempFactor(tempCurve, 25);
 
@@ -267,7 +295,7 @@ export function interpRdsAtTjMOhm(
       const valAtTj = valRaw * (kTargetObj.k / kTest);
       const valAt25 = valRaw * (k25Obj.k / kTest);
       return {
-        vgs: r.vgs_V,
+        vgs: Math.abs(r.vgs_V),
         tTest,
         valRaw,
         valAtTj,
@@ -317,9 +345,9 @@ export function interpRdsAtTjMOhm(
       : `${r.vgs}V:${f(r.valAtTj, 3)}mΩ`;
 
   if (rows.length === 1) {
-    const uncovered = vgs < rows[0].vgs - 0.5;
+    const uncovered = absVgs < rows[0].vgs - 0.5;
     const warn = uncovered
-      ? `当前 Vgs=${vgs.toFixed(2)}V 低于规格书唯一测试点 ${rows[0].vgs}V，缺少可用 Rds(on) 数据，存在低估风险`
+      ? `当前 |Vgs|=${absVgs.toFixed(2)}V 低于规格书唯一测试点 ${rows[0].vgs}V，缺少可用 Rds(on) 数据，存在低估风险`
       : null;
     return {
       mOhmAtTj: rows[0].valAtTj,
@@ -334,7 +362,7 @@ export function interpRdsAtTjMOhm(
     };
   }
 
-  if (vgs >= rows[rows.length - 1].vgs) {
+  if (absVgs >= rows[rows.length - 1].vgs) {
     const last = rows[rows.length - 1];
     return {
       mOhmAtTj: last.valAtTj,
@@ -344,24 +372,24 @@ export function interpRdsAtTjMOhm(
       kTempDesc: kTargetObj.methodDesc,
       warning: null,
       hasVgsCoverage: true,
-      methodDesc: `饱和档位取值 (Vgs=${f(vgs, 2)}V ≥ ${last.vgs}V, ${rowTag(last)}) → ${f(last.valAtTj, 3)} mΩ`,
+      methodDesc: `饱和档位取值 (|Vgs|=${f(absVgs, 2)}V ≥ ${last.vgs}V, ${rowTag(last)}) → ${f(last.valAtTj, 3)} mΩ`,
       hasNon25TestRows,
     };
   }
 
-  if (vgs < rows[0].vgs - 1e-6) {
+  if (absVgs < rows[0].vgs - 1e-6) {
     const dv = rows[1].vgs - rows[0].vgs;
     const slopeTj = dv > 0.05 ? (rows[1].valAtTj - rows[0].valAtTj) / dv : 0;
     const slope25 = dv > 0.05 ? (rows[1].valAt25 - rows[0].valAt25) / dv : 0;
-    const extrapTj = Math.max(rows[0].valAtTj, rows[0].valAtTj + slopeTj * (vgs - rows[0].vgs));
-    const extrap25 = Math.max(rows[0].valAt25, rows[0].valAt25 + slope25 * (vgs - rows[0].vgs));
+    const extrapTj = Math.max(rows[0].valAtTj, rows[0].valAtTj + slopeTj * (absVgs - rows[0].vgs));
+    const extrap25 = Math.max(rows[0].valAt25, rows[0].valAt25 + slope25 * (absVgs - rows[0].vgs));
     return {
       mOhmAtTj: extrapTj,
       mOhmAt25: extrap25,
       kTarget: kTargetObj.k,
       kTempDerived: kTargetObj.derived,
       kTempDesc: kTargetObj.methodDesc,
-      warning: `Vgs=${vgs.toFixed(2)}V 低于规格书最低表征电压 ${rows[0].vgs}V，已按线性保守外推（实测可能急剧抬升）`,
+      warning: `|Vgs|=${absVgs.toFixed(2)}V 低于规格书最低表征电压 ${rows[0].vgs}V，已按线性保守外推（实测可能急剧抬升）`,
       hasVgsCoverage: false,
       methodDesc: `低于最低档位线性外推 (${rowTag(rows[0])}) → ${f(extrapTj, 3)} mΩ`,
       hasNon25TestRows,
@@ -369,9 +397,9 @@ export function interpRdsAtTjMOhm(
   }
 
   for (let i = 0; i < rows.length - 1; i++) {
-    if (vgs >= rows[i].vgs - 1e-6 && vgs <= rows[i + 1].vgs + 1e-6) {
+    if (absVgs >= rows[i].vgs - 1e-6 && absVgs <= rows[i + 1].vgs + 1e-6) {
       const span = rows[i + 1].vgs - rows[i].vgs;
-      const t = span > 1e-6 ? Math.min(1, Math.max(0, (vgs - rows[i].vgs) / span)) : 0;
+      const t = span > 1e-6 ? Math.min(1, Math.max(0, (absVgs - rows[i].vgs) / span)) : 0;
       const valAtTj = rows[i].valAtTj + t * (rows[i + 1].valAtTj - rows[i].valAtTj);
       const valAt25 = rows[i].valAt25 + t * (rows[i + 1].valAt25 - rows[i].valAt25);
       return {
@@ -382,7 +410,7 @@ export function interpRdsAtTjMOhm(
         kTempDesc: kTargetObj.methodDesc,
         warning: null,
         hasVgsCoverage: true,
-        methodDesc: `先补温后插值 [${rowTag(rows[i])}, ${rowTag(rows[i + 1])}] @ ${f(vgs, 2)}V → ${f(valAtTj, 3)} mΩ`,
+        methodDesc: `先补温后插值 [${rowTag(rows[i])}, ${rowTag(rows[i + 1])}] @ ${f(absVgs, 2)}V → ${f(valAtTj, 3)} mΩ`,
         hasNon25TestRows,
       };
     }
@@ -432,7 +460,14 @@ export function calcGateCurrents(
   const isSlow = mode === 'maxLoss';
   const isFast = mode === 'fastTurnOn' || mode === 'minLoss';
 
-  const vgsEff = isSlow ? cfg.vgs.min : isFast ? cfg.vgs.max : cfg.vgs.typ;
+  const vgsBounds = resolveEffectiveVgsBounds(cfg);
+  const vgsEff = isSlow ? vgsBounds.min : isFast ? vgsBounds.max : vgsBounds.typ;
+  const vgsSourceNote = isSlow ? vgsBounds.minNote : isFast ? vgsBounds.maxNote : vgsBounds.typNote;
+  const vgsClampedByZener = isSlow
+    ? vgsBounds.minClamped
+    : isFast
+      ? vgsBounds.maxClamped
+      : vgsBounds.typClamped;
   const cc = cfg.driveMode === 'CC';
   const rgIntEff = (isSlow ? p.rgInt.max : isFast ? p.rgInt.min : p.rgInt.typ) ?? 1.5;
   const vplCheck = (isSlow ? p.vpl.max : isFast ? p.vpl.min : p.vpl.typ) ?? 3.0;
@@ -455,6 +490,7 @@ export function calcGateCurrents(
   let source = Infinity;
   let sink = Infinity;
   let usedParamsDesc: string;
+  const vgsOriginTag = vgsBounds.mode === 'VBUS_CLAMP' ? ` [${vgsSourceNote}]` : '';
   if (cc) {
     const rgExt = isSlow ? cfg.rgExtCC.max : isFast ? cfg.rgExtCC.min : cfg.rgExtCC.typ;
     // Active current sink uses the gate path. R_pd is the separate off-state pull-down.
@@ -462,7 +498,7 @@ export function calcGateCurrents(
     const currentCorner = isSlow ? 'min' : isFast ? 'max' : 'typ';
     source = Math.max(0, cfg.iSourceMa[currentCorner])/1000;
     sink = Math.max(0, cfg.iSinkMa[currentCorner])/1000;
-    usedParamsDesc = `CC · Vgs=${f(vgsEff,2)} V, Vth=${f(vthEff,2)} V, Vpl=${f(vplEff,2)} V, Isource=${f(source*1000,2)} mA, Isink=${f(sink*1000,2)} mA, Rg=${f(rTotOff,3)} Ω, 放电转折电压=${f(sink*rTotOff,3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff+source*rTotOn,2)} V（未计驱动器压降）`;
+    usedParamsDesc = `CC · Vgs=${f(vgsEff,2)} V${vgsOriginTag}, Vth=${f(vthEff,2)} V, Vpl=${f(vplEff,2)} V, Isource=${f(source*1000,2)} mA, Isink=${f(sink*1000,2)} mA, Rg=${f(rTotOff,3)} Ω, 放电转折电压=${f(sink*rTotOff,3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff+source*rTotOn,2)} V（未计驱动器压降）`;
   } else {
     const rgOnVal = isSlow ? cfg.rgOn.max : isFast ? cfg.rgOn.min : cfg.rgOn.typ;
     const rgOffVal = isSlow ? cfg.rgOff.max : isFast ? cfg.rgOff.min : cfg.rgOff.typ;
@@ -471,7 +507,7 @@ export function calcGateCurrents(
 
     rTotOn = Math.max(0.1, rgIntEff + rgOnVal + rDrvOnVal);
     rTotOff = Math.max(0.1, rgIntEff + rgOffVal + rDrvOffVal);
-    usedParamsDesc = `VR模式: Vgs=${f(vgsEff, 2)}V, Vth=${f(vthEff, 2)}V, Vpl=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${f(rDrvOnVal, 2)}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${f(rDrvOffVal, 2)}=${f(rTotOff, 2)}Ω`;
+    usedParamsDesc = `VR模式: |Vgs|=${f(vgsEff, 2)}V${vgsOriginTag}, |Vth|=${f(vthEff, 2)}V, |Vpl|=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${f(rDrvOnVal, 2)}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${f(rDrvOffVal, 2)}=${f(rTotOff, 2)}Ω`;
   }
 
   const rise = gateRamp(vgsEff-vthEff, dvOn, rTotOn, source, cc);
@@ -496,6 +532,9 @@ export function calcGateCurrents(
     rTotOff,
     vgsTooLow,
     vgsLowOverdrive,
+    vgsDriveModeUsed: vgsBounds.mode,
+    vgsSourceNote,
+    vgsClampedByZener,
     usedParamsDesc,
   };
 }
@@ -1744,44 +1783,50 @@ export function solveSingleChannel(
 ): ChannelResult {
   const isMax = channel === 'max';
   const isMin = channel === 'min';
+  const pmos = isPmosDevice(mos);
+  const pmosBlockedPwm = pmos && cfg.topology !== 'STATIC_SWITCH';
+  const effectiveCfg: OperatingConfig = pmosBlockedPwm
+    ? { ...cfg, topology: 'STATIC_SWITCH', fswKhz: 0 }
+    : cfg;
 
-  const tj = isMax ? cfg.tj.max : isMin ? cfg.tj.min : cfg.tj.typ;
-  const vbus = isMax ? cfg.vbus.max : isMin ? cfg.vbus.min : cfg.vbus.typ;
+  const tj = isMax ? effectiveCfg.tj.max : isMin ? effectiveCfg.tj.min : effectiveCfg.tj.typ;
+  const vbus = isMax ? effectiveCfg.vbus.max : isMin ? effectiveCfg.vbus.min : effectiveCfg.vbus.typ;
   let iloadInput =
     iloadOverride !== null
       ? Math.max(0, iloadOverride)
-      : Math.max(0, isMax ? cfg.iload.max : isMin ? cfg.iload.min : cfg.iload.typ);
+      : Math.max(0, isMax ? effectiveCfg.iload.max : isMin ? effectiveCfg.iload.min : effectiveCfg.iload.typ);
 
-  const fswHz = cfg.topology === 'STATIC_SWITCH' ? 0 : Math.max(0, cfg.fswKhz) * 1000;
+  const fswHz = effectiveCfg.topology === 'STATIC_SWITCH' ? 0 : Math.max(0, effectiveCfg.fswKhz) * 1000;
   const fswKhzEff = fswHz / 1000;
 
   const tdeadUsedNs = Math.max(
     0,
-    isMax ? cfg.tdeadNs.max : isMin ? cfg.tdeadNs.min : cfg.tdeadNs.typ,
+    isMax ? effectiveCfg.tdeadNs.max : isMin ? effectiveCfg.tdeadNs.min : effectiveCfg.tdeadNs.typ,
   );
 
-  const nPar = Math.max(1, Math.round(cfg.parallelCount || 1));
-  const imbalance = nPar > 1 && isMax ? Math.max(1, cfg.parallelImbalance || 1.1) : 1;
+  const nPar = Math.max(1, Math.round(effectiveCfg.parallelCount || 1));
+  const imbalance = nPar > 1 && isMax ? Math.max(1, effectiveCfg.parallelImbalance || 1.1) : 1;
   let iPerMosLoad = (iloadInput / nPar) * imbalance;
   let iNominalPerMos = iloadInput / nPar;
 
   const gd = calcGateCurrents(
     p,
-    cfg,
+    effectiveCfg,
     isMax ? 'maxLoss' : isMin ? 'minLoss' : 'typ',
   );
 
-  // 1. Rds(on) 先按每条记录的 k(Tj)/k(T_test) 补温到目标 Tj，再按 Vgs 插值
+  // 1. Rds(on) 先按每条记录的 k(Tj)/k(T_test) 补温到目标 Tj，再按 |Vgs| 插值
   const rdsObj = interpRdsAtTjMOhm(
     mos.static_params.rds_on_table,
     mos.static_params.rds_temp_curve,
     gd.vgsEff,
     tj,
     channel,
-    cfg.maxFallback,
-    cfg.minFallback,
+    effectiveCfg.maxFallback,
+    effectiveCfg.minFallback,
   );
   const rdsOhm = rdsObj.mOhmAtTj * 1e-3;
+  const vdsOnDropV = Number.isFinite(rdsOhm) ? iPerMosLoad * rdsOhm : NaN;
 
   // 2. 确定当前通道占空比并求解单管功耗（Max 通道对有占空比的 PWM 拓扑比较静态端点与可行 PWM 候选点）
   let ev: SinglePointEval;
@@ -1789,7 +1834,7 @@ export function solveSingleChannel(
   let feasibleMaxDutyPct: number | null = null;
   let feasibleMaxNote: string | null = null;
 
-  if (usesRl(cfg)) {
+  if (usesRl(effectiveCfg)) {
     const bridge = cfg.topology==='HALF_BRIDGE_SYNC';
     const params: RlInput = {
       resistanceOhm: cfg.loadRMilliohm/1000, inductanceH: cfg.loadLUh*1e-6,
@@ -1843,11 +1888,11 @@ export function solveSingleChannel(
     iPerMosLoad=iNominalPerMos*imbalance;
   } else if (
     isMax &&
-    (cfg.topology === 'SINGLE_SWITCH' || cfg.topology === 'HALF_BRIDGE_SYNC')
+    (effectiveCfg.topology === 'SINGLE_SWITCH' || effectiveCfg.topology === 'HALF_BRIDGE_SYNC')
   ) {
     const solved = solveMaxDutyCandidates(
       p,
-      cfg,
+      effectiveCfg,
       tj,
       vbus,
       iloadInput,
@@ -1865,22 +1910,25 @@ export function solveSingleChannel(
     feasibleMaxNote = solved.feasibleMaxNote;
   } else {
     const invertDutyForLs =
-      cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
-    const dutyUsedPct = invertDutyForLs
-      ? isMax
-        ? cfg.dutyPct.min
-        : isMin
-          ? cfg.dutyPct.max
-          : cfg.dutyPct.typ
-      : isMax
-        ? cfg.dutyPct.max
-        : isMin
-          ? cfg.dutyPct.min
-          : cfg.dutyPct.typ;
+      effectiveCfg.topology === 'HALF_BRIDGE_SYNC' && effectiveCfg.bridgeSide === 'LOW_SIDE';
+    const dutyUsedPct =
+      effectiveCfg.topology === 'STATIC_SWITCH'
+        ? 100
+        : invertDutyForLs
+          ? isMax
+            ? effectiveCfg.dutyPct.min
+            : isMin
+              ? effectiveCfg.dutyPct.max
+              : effectiveCfg.dutyPct.typ
+          : isMax
+            ? effectiveCfg.dutyPct.max
+            : isMin
+              ? effectiveCfg.dutyPct.min
+              : effectiveCfg.dutyPct.typ;
     const dutyCmd = Math.min(1, Math.max(0, dutyUsedPct / 100));
     ev = evaluateOperatingPoint(
       p,
-      cfg,
+      effectiveCfg,
       channel,
       tj,
       vbus,
@@ -1901,11 +1949,11 @@ export function solveSingleChannel(
   let pPwmCluster: number;
   if (nPar === 1) {
     pBypassCluster = ev.pBypass;
-    pPwmCluster = ev.pPwmTotal;
+    pPwmCluster = pmosBlockedPwm ? NaN : ev.pPwmTotal;
   } else {
     const nomEval = evaluateOperatingPoint(
       p,
-      cfg,
+      effectiveCfg,
       channel,
       tj,
       vbus,
@@ -1923,11 +1971,11 @@ export function solveSingleChannel(
     );
     pBypassCluster = Number.isFinite(ev.pBypass) ? nPar * nomEval.pBypass : NaN;
     pPwmCluster =
-      ev.pwmTimingStatus === 'FAIL' || nomEval.pwmTimingStatus === 'FAIL'
+      pmosBlockedPwm || ev.pwmTimingStatus === 'FAIL' || nomEval.pwmTimingStatus === 'FAIL'
         ? NaN
         : nPar * nomEval.pPwmTotal;
   }
-  const pGateCluster = nPar * ev.pGateTotal;
+  const pGateCluster = pmosBlockedPwm ? NaN : nPar * ev.pGateTotal;
 
   // 4. 构建 10 步完整校核追踪（与实际计算严格同源）
   const chTag = isMax ? 'Max 最劣 WCCA' : isMin ? 'Min 最小功耗' : 'Typ 典型值';
@@ -2149,12 +2197,71 @@ export function solveSingleChannel(
     },
   ];
 
+  const pmosStaticSteps: CalculationStep[] | null = pmos
+    ? [
+        {
+          stepNo: '步骤 1',
+          category: 'current',
+          title: `PMOS 高边直通电流与导通压降 (${chTag})`,
+          formula:
+            'PMOS 仅评估 100% 直通/防反接（按正幅值求解）：|I_mos| = (|I_load| / N_par) × k_imb；|Vds_on| = |I_mos| × Rds(on)',
+          substitution: `|I_mos| = (${f(iloadInput, 2)} / ${nPar}) × ${f(imbalance, 2)} = ${f(iPerMosLoad, 3)} A；|Vds_on| = ${f(iPerMosLoad, 3)} × ${f(rdsOhm * 1000, 3)} mΩ = ${f(vdsOnDropV, 4)} V`,
+          resultText: `|I_mos| = ${f(iPerMosLoad, 3)} A · |Vds_on| = ${f(vdsOnDropV, 3)} V`,
+          note: pmosBlockedPwm
+            ? '当前全局拓扑为 PWM 类拓扑：PMOS 仅支持常通/防反接直通评估，不计算 PWM 开关损耗，仅保留 100% 直通功耗参考。'
+            : 'PMOS 高边直通按正幅值求解损耗（功耗恒为正瓦特），推送示波器时按真实负极性（Vgs/Vds/Id ≤ 0）显示。',
+        },
+        {
+          stepNo: '步骤 2',
+          category: 'gate',
+          title: '栅极驱动幅值 |Vgs_eff| 来源与过驱裕量校核',
+          formula:
+            gd.vgsDriveModeUsed === 'VBUS_CLAMP'
+              ? '|Vgs_eff| = min(max(0, (Vbus − V_drop) × k_div), V_zener)；需满足 |Vgs_eff| > |Vpl| 且覆盖 Rds(on) 表征点'
+              : '手动输入 |Vgs_eff|；需满足 |Vgs_eff| > |Vpl| 且覆盖 Rds(on) 表征点',
+          substitution: `${gd.vgsSourceNote ?? `|Vgs|=${f(gd.vgsEff, 2)}V`} → 生效 |Vgs_eff| = ${f(gd.vgsEff, 2)} V（实测极性 Vgs = −${f(gd.vgsEff, 2)} V）；|Vth| = ${f(gd.vthEff, 2)} V，|Vpl| 校核基准 = ${f(gd.vplCheck, 2)} V`,
+          resultText: `|Vgs_eff| = ${f(gd.vgsEff, 2)} V${gd.vgsClampedByZener ? ' (Zener钳位)' : ''}`,
+          note: gd.vgsTooLow
+            ? '欠驱失效：当前 |Vgs_eff| 未越过米勒平台，冷启动低压下无法充分增强导通！'
+            : undefined,
+        },
+        {
+          stepNo: '步骤 3',
+          category: 'rds',
+          title: 'Rds(on)(|Vgs_eff|, Tj) 先补温后插值',
+          formula: '每行 Rds_i(Tj) = Rds_i(T_test) × k(Tj) / k(T_test) → 按 |Vgs_eff| 线性插值',
+          substitution: `${rdsObj.methodDesc}；温度系数 ${rdsObj.kTempDesc} → Rds(${f(tj, 0)}°C) = ${f(rdsOhm * 1000, 3)} mΩ (25°C 归算 ${f(rdsObj.mOhmAt25, 3)} mΩ)`,
+          resultText: `${f(rdsOhm * 1000, 3)} mΩ`,
+          note: rdsObj.warning || undefined,
+        },
+        {
+          stepNo: '步骤 4',
+          category: 'summary',
+          title: `PMOS 100% 直通导通损耗 P_bypass (${chTag})`,
+          formula: 'P_bypass = |I_mos|² × Rds(on)(|Vgs_eff|, Tj)（f_sw = 0，无 PWM 开关/死区/Qrr/Qoss 损耗）',
+          substitution: `P_bypass = ${f(iPerMosLoad, 3)}² × ${f(rdsOhm, 6)} Ω = ${f(ev.pBypass, 4)} W${
+            nPar > 1 ? `（并联 ${nPar} 颗标称均流整路 = ${f(pBypassCluster, 4)} W）` : ''
+          }`,
+          resultText: `${f(ev.pBypass, 4)} W`,
+          note: pmosBlockedPwm
+            ? 'PMOS 不参与 PWM 开关计算；请将左侧拓扑切至“常通电子开关 / 防反接（100% 直通）”以完整启用选型排名与直通波形推送。'
+            : undefined,
+        },
+      ]
+    : null;
+
+  const finalPwmTotal = pmosBlockedPwm ? NaN : ev.pPwmTotal;
+  const finalPwmTimingStatus: VerdictStatus = pmosBlockedPwm ? 'N/A' : ev.pwmTimingStatus;
+  const finalPwmTimingMessage = pmosBlockedPwm
+    ? 'PMOS 仅支持常通/防反接（100% 直通）评估，不做 PWM 开关损耗计算'
+    : ev.pwmTimingMessage;
+
   return {
     channel,
     tj,
     vbus,
     iloadInput,
-    dutyUsedPct,
+    dutyUsedPct: effectiveCfg.topology === 'STATIC_SWITCH' ? 100 : dutyUsedPct,
     dutyEffPct: ev.timing.dutyEff * 100,
     deadDutyPct: ev.timing.deadDuty * 100,
     tdeadUsedNs,
@@ -2180,32 +2287,45 @@ export function solveSingleChannel(
     tOffBudgetNs: ev.tOffBudgetNs,
     onWindowNs: ev.timing.onWindowNs,
     offWindowNs: ev.timing.offWindowNs,
-    pwmTimingStatus: ev.pwmTimingStatus,
-    pwmTimingMessage: ev.pwmTimingMessage,
+    pwmTimingStatus: finalPwmTimingStatus,
+    pwmTimingMessage: finalPwmTimingMessage,
     pulseSwallowed: ev.timing.pulseSwallowed,
-    hasPwmEdges: ev.timing.hasPwmEdges,
+    hasPwmEdges: pmosBlockedPwm ? false : ev.timing.hasPwmEdges,
     feasibleMaxPowerW,
     feasibleMaxDutyPct,
     feasibleMaxNote,
-    missingAppliedParams: ev.missingAppliedParams,
+    missingAppliedParams: pmos ? [] : ev.missingAppliedParams,
+    isPmos: pmos,
+    vdsOnDropV,
     vsdTj: ev.vsdTj,
     pBypass: ev.pBypass,
     pBypassCluster,
-    pPwmTotal: ev.pPwmTotal,
+    pPwmTotal: finalPwmTotal,
     pPwmCluster,
-    pGateTotal: ev.pGateTotal,
+    pGateTotal: pmosBlockedPwm ? NaN : ev.pGateTotal,
     pGateCluster,
-    parts: {
-      pCond: ev.pCond,
-      pSw: ev.pSw,
-      pSwVoltage: ev.pSwVoltage,
-      pSwCurrent: ev.pSwCurrent,
-      pDead: ev.pDead,
-      pRr: ev.pRr,
-      pOss: ev.pOss,
-      pGateMos: ev.pGateMos,
-    },
-    steps,
+    parts: pmosBlockedPwm
+      ? {
+          pCond: ev.pBypass,
+          pSw: NaN,
+          pSwVoltage: NaN,
+          pSwCurrent: NaN,
+          pDead: 0,
+          pRr: 0,
+          pOss: 0,
+          pGateMos: 0,
+        }
+      : {
+          pCond: ev.pCond,
+          pSw: ev.pSw,
+          pSwVoltage: ev.pSwVoltage,
+          pSwCurrent: ev.pSwCurrent,
+          pDead: ev.pDead,
+          pRr: ev.pRr,
+          pOss: ev.pOss,
+          pGateMos: ev.pGateMos,
+        },
+    steps: pmosStaticSteps ?? steps,
   };
 }
 
@@ -2380,39 +2500,59 @@ export function calcAutomotiveDerating(
   cfg: OperatingConfig,
   maxCh: ChannelResult,
 ): AutomotiveDeratingCheck {
-  const vdsMaxV = mos.meta.vds_max_V || 0;
+  const pmos = isPmosDevice(mos);
+  const vdsMaxV = Math.abs(mos.meta.vds_max_V || 0);
   const derating = Math.min(1, Math.max(0.5, cfg.vdsDeratingFactor || 0.8));
   const vdsAllowedV = vdsMaxV * derating;
   const vbusMaxV = cfg.vbus.max;
   const vbusMaxRatioPct = vdsMaxV > 0 ? (vbusMaxV / vdsMaxV) * 100 : 999;
+  const vdsSym = pmos ? '|Vds_max|' : 'Vds_max';
+  const vgsSym = pmos ? '|Vgs|' : 'Vgs';
 
   let vdsStatus: VerdictStatus = 'PASS';
   let vdsMessage = `稳态母线 Vbus_max ${vbusMaxV.toFixed(1)}V ≤ ${(derating * 100).toFixed(0)}% 降额限值 ${vdsAllowedV.toFixed(1)}V`;
 
   if (vbusMaxV > vdsMaxV) {
     vdsStatus = 'FAIL';
-    vdsMessage = `电压超限：稳态 Vbus_max (${vbusMaxV.toFixed(1)}V) 超出额定 Vds_max (${vdsMaxV}V)`;
+    vdsMessage = `电压超限：稳态 Vbus_max (${vbusMaxV.toFixed(1)}V) 超出额定 ${vdsSym} (${vdsMaxV}V)`;
   } else if (vbusMaxV > vdsAllowedV) {
     vdsStatus = 'WARN';
-    vdsMessage = `降额不足：稳态 Vbus_max ${vbusMaxV.toFixed(1)}V 占 Vds_max 的 ${vbusMaxRatioPct.toFixed(0)}%，超过 ${(derating * 100).toFixed(0)}% 降额红线 (${vdsAllowedV.toFixed(1)}V)`;
+    vdsMessage = `降额不足：稳态 Vbus_max ${vbusMaxV.toFixed(1)}V 占 ${vdsSym} 的 ${vbusMaxRatioPct.toFixed(0)}%，超过 ${(derating * 100).toFixed(0)}% 降额红线 (${vdsAllowedV.toFixed(1)}V)`;
   }
 
-  let vgsStatus: VerdictStatus = 'PASS';
-  let vgsMessage = `Vgs_min ${maxCh.gd.vgsEff.toFixed(2)}V 充分高于米勒平台 ${maxCh.gd.vplCheck.toFixed(2)}V`;
+  const vgsBounds = resolveEffectiveVgsBounds(cfg);
+  const vgsMaxRatingV = Math.abs(mos.meta.vgs_max_V ?? 20);
+  const vgsPeakAppliedV = vgsBounds.peakAtVbusMax;
+  let vgsOverdriveStatus: VerdictStatus = 'PASS';
+  let vgsOverdriveMessage = `峰值 ${vgsSym}_max ${vgsPeakAppliedV.toFixed(2)}V ≤ 器件额定 |Vgs_max| ${vgsMaxRatingV.toFixed(0)}V`;
+  if (vgsPeakAppliedV > vgsMaxRatingV + 1e-6) {
+    vgsOverdriveStatus = 'FAIL';
+    vgsOverdriveMessage = `栅压超限：高母线/最大驱动峰值 ${vgsSym} (${vgsPeakAppliedV.toFixed(2)}V) 超出器件绝对最大额定 |Vgs_max| (${vgsMaxRatingV.toFixed(0)}V)，需加装或降低稳压管钳位电压`;
+  } else if (vgsPeakAppliedV > vgsMaxRatingV * 0.9) {
+    vgsOverdriveStatus = 'WARN';
+    vgsOverdriveMessage = `栅压裕量偏紧：峰值 ${vgsSym} (${vgsPeakAppliedV.toFixed(2)}V) 已达额定 |Vgs_max| (${vgsMaxRatingV.toFixed(0)}V) 的 ${((vgsPeakAppliedV / vgsMaxRatingV) * 100).toFixed(0)}%`;
+  }
 
-  if (cfg.topology === 'STATIC_SWITCH') {
-    // 常通模式：单独检查 Vgs 下是否有可用 Rds(on) 数据，并拦截 Vgs <= Vpl
+  const vgsOriginPrefix =
+    vgsBounds.mode === 'VBUS_CLAMP' && maxCh.gd.vgsSourceNote ? `（${maxCh.gd.vgsSourceNote}）` : '';
+
+  let vgsStatus: VerdictStatus = 'PASS';
+  let vgsMessage = `${vgsSym}_min ${maxCh.gd.vgsEff.toFixed(2)}V${vgsOriginPrefix} 充分高于米勒平台 ${maxCh.gd.vplCheck.toFixed(2)}V`;
+
+  const staticCheck = cfg.topology === 'STATIC_SWITCH' || pmos;
+  if (staticCheck) {
+    // 常通/PMOS 直通模式：重点检查冷启动低母线 Vgs_min 欠驱与 Rds(on) 档位覆盖
     if (maxCh.gd.vgsTooLow) {
       vgsStatus = 'FAIL';
-      vgsMessage = `常通欠驱失效：Vgs_min (${maxCh.gd.vgsEff.toFixed(2)}V) ≤ 米勒平台 (${maxCh.gd.vplCheck.toFixed(2)}V)，无法可靠增强导通`;
+      vgsMessage = `常通欠驱失效：${vgsSym}_min (${maxCh.gd.vgsEff.toFixed(2)}V)${vgsOriginPrefix} ≤ 米勒平台 (${maxCh.gd.vplCheck.toFixed(2)}V)，无法可靠增强导通`;
     } else if (!maxCh.rdsHasVgsCoverage) {
       vgsStatus = 'WARN';
       vgsMessage =
-        maxCh.rdsWarn ||
-        `常通 Vgs_min (${maxCh.gd.vgsEff.toFixed(2)}V) 缺少规格书对应档位 Rds(on) 数据，已按保守外推估算`;
+        (maxCh.rdsWarn ? `${maxCh.rdsWarn}${vgsOriginPrefix}` : null) ||
+        `常通 ${vgsSym}_min (${maxCh.gd.vgsEff.toFixed(2)}V)${vgsOriginPrefix} 缺少规格书对应档位 Rds(on) 数据，已按保守外推估算`;
     } else if (maxCh.gd.vgsLowOverdrive) {
       vgsStatus = 'WARN';
-      vgsMessage = `常通过驱裕量偏窄：Vgs_min (${maxCh.gd.vgsEff.toFixed(2)}V) 仅高出米勒平台 ${(maxCh.gd.vgsEff - maxCh.gd.vplCheck).toFixed(2)}V`;
+      vgsMessage = `常通过驱裕量偏窄：${vgsSym}_min (${maxCh.gd.vgsEff.toFixed(2)}V)${vgsOriginPrefix} 仅高出米勒平台 ${(maxCh.gd.vgsEff - maxCh.gd.vplCheck).toFixed(2)}V`;
     }
   } else {
     if (maxCh.gd.zeroDriveCurrent && cfg.fswKhz > 0 && maxCh.hasPwmEdges) {
@@ -2420,13 +2560,24 @@ export function calcAutomotiveDerating(
       vgsMessage = '驱动电流为 0 mA：拉电流或灌电流为 0，PWM 模式下无法正常驱动 MOSFET 开关';
     } else if (maxCh.gd.vgsTooLow) {
       vgsStatus = 'FAIL';
-      vgsMessage = `欠驱失效：Vgs_min (${maxCh.gd.vgsEff.toFixed(2)}V) ≤ 米勒平台 (${maxCh.gd.vplCheck.toFixed(2)}V)，已停止计算开关与总功耗`;
+      vgsMessage = `欠驱失效：${vgsSym}_min (${maxCh.gd.vgsEff.toFixed(2)}V)${vgsOriginPrefix} ≤ 米勒平台 (${maxCh.gd.vplCheck.toFixed(2)}V)，已停止计算开关与总功耗`;
     } else if (maxCh.gd.vgsLowOverdrive || maxCh.rdsWarn) {
       vgsStatus = 'WARN';
       vgsMessage =
         maxCh.rdsWarn ||
-        `过驱裕量偏窄：Vgs_min (${maxCh.gd.vgsEff.toFixed(2)}V) 仅高出米勒平台 ${(maxCh.gd.vgsEff - maxCh.gd.vplCheck).toFixed(2)}V`;
+        `过驱裕量偏窄：${vgsSym}_min (${maxCh.gd.vgsEff.toFixed(2)}V)${vgsOriginPrefix} 仅高出米勒平台 ${(maxCh.gd.vgsEff - maxCh.gd.vplCheck).toFixed(2)}V`;
     }
+  }
+
+  // 合并高母线 |Vgs_max| 过驱校核结论
+  if (vgsOverdriveStatus === 'FAIL') {
+    vgsMessage = vgsStatus === 'FAIL' ? `${vgsMessage}；${vgsOverdriveMessage}` : vgsOverdriveMessage;
+    vgsStatus = 'FAIL';
+  } else if (vgsOverdriveStatus === 'WARN' && vgsStatus === 'PASS') {
+    vgsStatus = 'WARN';
+    vgsMessage = vgsOverdriveMessage;
+  } else if (vgsOverdriveStatus === 'WARN' && vgsStatus === 'WARN') {
+    vgsMessage = `${vgsMessage}；${vgsOverdriveMessage}`;
   }
 
   const pwmTimingStatus = maxCh.pwmTimingStatus;
@@ -2448,6 +2599,10 @@ export function calcAutomotiveDerating(
     vdsMessage,
     vgsStatus,
     vgsMessage,
+    vgsMaxRatingV,
+    vgsPeakAppliedV,
+    vgsOverdriveStatus,
+    vgsOverdriveMessage,
     pwmTimingStatus,
     pwmTimingMessage,
     overallStatus,
@@ -2459,10 +2614,12 @@ export function evaluateDevice(
   cfg: OperatingConfig,
   iloadOverride: number | null = null,
 ): EvaluationResult {
+  const pmos = isPmosDevice(mos);
+  const pmosStaticOnlyBlocked = pmos && cfg.topology !== 'STATIC_SWITCH';
   const p = resolveMosParams(mos, cfg);
 
   const corners: EvalChannel[] = ['min','typ','max'];
-  const badRl = usesRl(cfg) && (
+  const badRl = !pmosStaticOnlyBlocked && usesRl(cfg) && (
     ![cfg.loadRMilliohm,cfg.loadLUh,cfg.fswKhz].every(v => Number.isFinite(v) && v>0) ||
     corners.some(k => !(cfg.vbus[k]>0 && cfg.dutyPct[k]>=0 && cfg.dutyPct[k]<=100) ||
       (cfg.topology==='HALF_BRIDGE_SYNC' && !(cfg.tdeadNs[k]>=0 && 2*cfg.tdeadNs[k]*cfg.fswKhz<1e6))));
@@ -2470,6 +2627,8 @@ export function evaluateDevice(
   if (badRl || p.missingCritical.length > 0) {
     return {
       error: badRl ? '稳态 RL 要求 R、L、母线电压、频率均大于零，D 在 0–100% 内，双沿死区小于周期。' : `关键参数缺失，已拦截计算：${p.missingCritical.join(', ')}`,
+      isPmos: pmos,
+      pmosStaticOnlyBlocked,
       p,
       missingAppliedParams: [],
       hasIncompleteLossData: true,
@@ -2484,8 +2643,8 @@ export function evaluateDevice(
   const max = solveSingleChannel(mos, p, cfg, iloadOverride, 'max');
   // Low-side worst dissipation can occur below Dmax. Check turn-off
   // separately at the highest commanded duty and shortest dead time.
-  let stCfg = cfg;
-  if (max.rl && cfg.topology === 'HALF_BRIDGE_SYNC') {
+  let stCfg = pmos ? { ...cfg, topology: 'STATIC_SWITCH' as const } : cfg;
+  if (!pmos && max.rl && cfg.topology === 'HALF_BRIDGE_SYNC') {
     const highDuty = Math.max(cfg.dutyPct.min,cfg.dutyPct.max)/100;
     const peak = iloadOverride !== null ? max.rl.peakA : solveRl({
       resistanceOhm:cfg.loadRMilliohm/1000, inductanceH:cfg.loadLUh*1e-6, busV:max.vbus,
@@ -2496,6 +2655,9 @@ export function evaluateDevice(
     stCfg = { ...cfg, iload:{...cfg.iload,max:Math.max(peak,min.rl!.peakA,typ.rl!.peakA,max.rl.peakA)} };
   }
   const st = calcShootThroughWcca(p, stCfg);
+  if (pmos) {
+    st.note = 'PMOS 仅用于 100% 直通/防反接开关，不适用桥臂直通校验。';
+  }
   const derating = calcAutomotiveDerating(mos, cfg, max);
 
   const missingSet = new Set<'Qrr' | 'Qoss'>([
@@ -2503,7 +2665,7 @@ export function evaluateDevice(
     ...typ.missingAppliedParams,
     ...max.missingAppliedParams,
   ]);
-  const missingAppliedParams = Array.from(missingSet);
+  const missingAppliedParams = pmos ? [] : Array.from(missingSet);
   const hasIncompleteLossData = missingAppliedParams.length > 0;
 
   const fomQg =
@@ -2518,6 +2680,8 @@ export function evaluateDevice(
   let overallVerdict: VerdictStatus = 'PASS';
   if (derating.overallStatus === 'FAIL' || st.overall === 'FAIL') {
     overallVerdict = 'FAIL';
+  } else if (pmosStaticOnlyBlocked) {
+    overallVerdict = 'N/A';
   } else if (
     derating.overallStatus === 'WARN' ||
     st.overall === 'WARN' ||
@@ -2528,6 +2692,8 @@ export function evaluateDevice(
 
   return {
     error: null,
+    isPmos: pmos,
+    pmosStaticOnlyBlocked,
     p,
     min,
     typ,
@@ -2647,13 +2813,14 @@ export function formatAuditReportText(
         ? 'Min 最小功耗通道'
         : 'Typ 典型通道';
 
+  const pmos = isPmosDevice(mos);
   const lines: string[] = [
     `=== MOSFET 功耗 WCCA 计算校核清单 ===`,
-    `器件型号: ${mos.meta.part_number} (${mos.meta.manufacturer || '-'} · ${mos.meta.package || '-'} · ${mos.meta.vds_max_V}V)`,
+    `器件型号: ${mos.meta.part_number} (${mos.meta.manufacturer || '-'} · ${mos.meta.package || '-'} · ${pmos ? 'P-Channel' : 'N-Channel'} · ${formatSignedRating(mos.meta.vds_max_V, pmos)}V)`,
     `校核通道: ${chName}`,
-    `拓扑与频率: ${cfg.topology}${cfg.topology === 'HALF_BRIDGE_SYNC' ? ` (${cfg.bridgeSide})` : ''} · f_sw = ${cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz} kHz`,
-    `工况输入: Vbus=${ch.vbus}V · I_load=${f(ch.iloadInput,3)}A · Tj=${ch.tj}°C · Vgs_eff=${ch.gd.vgsEff.toFixed(2)}V · t_dead=${ch.tdeadUsedNs}ns`,
-    `PWM时序状态: ${ch.pwmTimingStatus} (${ch.pwmTimingMessage})`,
+    `拓扑与频率: ${cfg.topology}${cfg.topology === 'HALF_BRIDGE_SYNC' ? ` (${cfg.bridgeSide})` : ''} · f_sw = ${cfg.topology === 'STATIC_SWITCH' || pmos ? 0 : cfg.fswKhz} kHz`,
+    `工况输入: Vbus=${ch.vbus}V · I_load=${f(ch.iloadInput,3)}A · Tj=${ch.tj}°C · ${pmos ? '|Vgs_eff|' : 'Vgs_eff'}=${ch.gd.vgsEff.toFixed(2)}V${ch.gd.vgsSourceNote ? ` (${ch.gd.vgsSourceNote})` : ''}${pmos ? ` · |Vds_on|=${f(ch.vdsOnDropV ?? NaN, 4)}V` : ` · t_dead=${ch.tdeadUsedNs}ns`}`,
+    `时序/模式状态: ${ch.pwmTimingStatus} (${ch.pwmTimingMessage})`,
   ];
   if (ch.feasibleMaxNote) {
     lines.push(`可行工况参考: ${ch.feasibleMaxNote}`);

@@ -52,6 +52,8 @@ export interface MosWaveformLossOptions {
   freewheelCurrentThreshA?: number;
   /** Maximum Vds fraction of Vbus during off-state freewheeling (default 0.25). */
   freewheelVdsMaxFrac?: number;
+  /** MOSFET polarity mode: 'auto' (default) inspects channel metadata / negative Vgs+Vds signature; 'pmos' normalizes negative Vgs/Vds/Ids for analysis while keeping raw display arrays. */
+  polarity?: 'auto' | 'nmos' | 'pmos';
 }
 
 export interface MosWaveformLossInterval {
@@ -87,6 +89,10 @@ export interface MosWaveformLossResult {
   detectedFswHz: number | null;
   /** True when MOSFET gate stays continuously OFF (no PWM) and conducts purely via body diode freewheeling. */
   isPassiveBodyDiode?: boolean;
+  /** True when MOSFET gate stays continuously ON (100% static conduction, no switching edges). */
+  isContinuousStaticOn?: boolean;
+  /** Detected or explicitly selected MOSFET channel polarity ('nmos' or 'pmos'). */
+  detectedPolarity?: 'nmos' | 'pmos';
   events: SwitchingEventResult[];
   intervals: MosWaveformLossInterval[];
   eTotalSignedJ: number;
@@ -301,6 +307,45 @@ function partitionNonSwitchingGap(
   });
 }
 
+function negateFloat32(src: Float32Array): Float32Array {
+  const out = new Float32Array(src.length);
+  for (let i = 0; i < src.length; i++) {
+    const val = src[i];
+    out[i] = val === 0 ? 0 : -val;
+  }
+  return out;
+}
+
+function detectPmosPolarity(
+  vgs: Float32Array,
+  vds: Float32Array,
+  vgsCh: WaveformChannel,
+  vdsCh: WaveformChannel,
+  idsCh: WaveformChannel,
+  explicitPolarity?: 'auto' | 'nmos' | 'pmos',
+): boolean {
+  if (explicitPolarity === 'pmos') return true;
+  if (explicitPolarity === 'nmos') return false;
+  if (vgsCh.mosPolarity === 'P' || vdsCh.mosPolarity === 'P' || idsCh.mosPolarity === 'P') return true;
+  if (vgsCh.mosPolarity === 'N' || vdsCh.mosPolarity === 'N' || idsCh.mosPolarity === 'N') return false;
+
+  let vgsMin = Infinity;
+  let vgsMax = -Infinity;
+  let vdsMax = -Infinity;
+  for (let i = 0; i < vgs.length; i++) {
+    const g = vgs[i];
+    if (Number.isFinite(g)) {
+      if (g < vgsMin) vgsMin = g;
+      if (g > vgsMax) vgsMax = g;
+    }
+    const d = vds[i];
+    if (Number.isFinite(d) && d > vdsMax) {
+      vdsMax = d;
+    }
+  }
+  return Number.isFinite(vgsMin) && Number.isFinite(vgsMax) && vgsMax <= 1.0 && vgsMin <= -2.0 && vdsMax <= 1.5;
+}
+
 /**
  * Batch-analyzes MOSFET switching events and whole-cycle energy breakdown inside [tStart, tEnd].
  */
@@ -327,28 +372,45 @@ export function analyzeMosWaveformLoss(
     ? 'threshold'
     : (opts.eventParams?.windowMode ?? 'power_tail');
 
-  const gateEdges = detectVgsHysteresisEdges(vgs, {
+  const isPmos = detectPmosPolarity(vgs, vds, vgsCh, vdsCh, idsCh, opts.polarity);
+  // Negate working arrays for PMOS so edge detection, Vbus estimation, and conduction classification operate
+  // in positive magnitude convention while keeping instantaneous power (-Vds)*(-Ids) === Vds*Ids invariant.
+  const workVgs = isPmos ? negateFloat32(vgs) : vgs;
+  const workVds = isPmos ? negateFloat32(vds) : vds;
+  const workIds = isPmos ? negateFloat32(ids) : ids;
+  const workOppositeVgs =
+    isPmos && oppositeVgs && opts.oppositeVgsCh?.mosPolarity === 'P'
+      ? negateFloat32(oppositeVgs)
+      : oppositeVgs;
+
+  const gateEdges = detectVgsHysteresisEdges(workVgs, {
     vgsHystLowFrac: opts.eventParams?.vgsHystLowFrac,
     vgsHystHighFrac: opts.eventParams?.vgsHystHighFrac,
     allowFlatGate: true,
   });
-  const { vgsLowV, vgsHighV, vgsMidV, vgsLoThreshV, risingEdges, fallingEdges } = gateEdges;
-  const vgsSwingV = Math.max(0, vgsHighV - vgsLowV);
+  const { vgsLowV: workVgsLowV, vgsHighV: workVgsHighV, vgsMidV, vgsLoThreshV, risingEdges, fallingEdges } = gateEdges;
+  const vgsSwingV = Math.max(0, workVgsHighV - workVgsLowV);
+  const vgsHighV = isPmos ? -workVgsHighV : workVgsHighV;
+  const vgsLowV = isPmos ? -workVgsLowV : workVgsLowV;
 
   const isFlatGate = Boolean(gateEdges.isFlatGate);
   const isGateAlwaysOff = Boolean(gateEdges.isGateAlwaysOff);
   let isPassiveBodyDiode = false;
+  let isContinuousStaticOn = false;
+  let flatVdsMaxAbs = 0;
   if (isFlatGate) {
     let vdsMin = Infinity;
     let vdsMax = -Infinity;
     let maxAbsIds = 0;
     for (let i = 0; i < len; i++) {
-      if (Number.isFinite(vds[i])) {
-        if (vds[i] < vdsMin) vdsMin = vds[i];
-        if (vds[i] > vdsMax) vdsMax = vds[i];
+      if (Number.isFinite(workVds[i])) {
+        if (workVds[i] < vdsMin) vdsMin = workVds[i];
+        if (workVds[i] > vdsMax) vdsMax = workVds[i];
+        const aV = Math.abs(workVds[i]);
+        if (aV > flatVdsMaxAbs) flatVdsMaxAbs = aV;
       }
-      if (Number.isFinite(ids[i])) {
-        const a = Math.abs(ids[i]);
+      if (Number.isFinite(workIds[i])) {
+        const a = Math.abs(workIds[i]);
         if (a > maxAbsIds) maxAbsIds = a;
       }
     }
@@ -357,9 +419,15 @@ export function analyzeMosWaveformLoss(
       throw new Error(`Vgs 门极摆幅仅 ${vgsSwingV.toFixed(2)}V，未能识别到有效开关脉冲。`);
     }
     isPassiveBodyDiode = isGateAlwaysOff;
+    isContinuousStaticOn = !isGateAlwaysOff;
   }
 
-  const vBusSteadyV = estimateOffStateVbus(vds, opts.vBusOverrideV);
+  // In 100% static-ON conduction there is no off-state Vbus blocking plateau; avoid throwing on low |Vds_on|.
+  const vBusSteadyV = isContinuousStaticOn
+    ? (opts.vBusOverrideV !== undefined && Number.isFinite(opts.vBusOverrideV) && opts.vBusOverrideV > 0
+        ? opts.vBusOverrideV
+        : Math.max(12, flatVdsMaxAbs * 10))
+    : estimateOffStateVbus(workVds, opts.vBusOverrideV);
 
   const freewheelCurrentThreshA = opts.freewheelCurrentThreshA ?? 0.15;
   const freewheelVdsMaxFrac = opts.freewheelVdsMaxFrac ?? 0.25;
@@ -431,7 +499,7 @@ export function analyzeMosWaveformLoss(
     let bestDur = 0;
     let runStart = -1;
     for (let j = idxA; j <= idxB; j++) {
-      const isBlocking = Number.isFinite(vds[j]) && vds[j] >= vHighThresh;
+      const isBlocking = Number.isFinite(workVds[j]) && workVds[j] >= vHighThresh;
       if (isBlocking) {
         if (runStart < 0) runStart = j;
       } else if (runStart >= 0) {
@@ -474,10 +542,10 @@ export function analyzeMosWaveformLoss(
         cycleIndex: cyc.cycleIndex,
         type: 'turn_on',
         time,
-        vgs,
-        vds,
-        ids,
-        oppositeVgs,
+        vgs: workVgs,
+        vds: workVds,
+        ids: workIds,
+        oppositeVgs: workOppositeVgs,
         pLossDirectW,
         gateIdx: cyc.rIdx,
         searchStartIdx: onSearchStart,
@@ -497,10 +565,10 @@ export function analyzeMosWaveformLoss(
         cycleIndex: cyc.cycleIndex,
         type: 'turn_off',
         time,
-        vgs,
-        vds,
-        ids,
-        oppositeVgs,
+        vgs: workVgs,
+        vds: workVds,
+        ids: workIds,
+        oppositeVgs: workOppositeVgs,
         pLossDirectW,
         gateIdx: cyc.fIdx,
         searchStartIdx: offSearchStart,
@@ -528,10 +596,10 @@ export function analyzeMosWaveformLoss(
       cycleIndex: completeCycles.length,
       type: 'turn_on',
       time,
-      vgs,
-      vds,
-      ids,
-      oppositeVgs,
+      vgs: workVgs,
+      vds: workVds,
+      ids: workIds,
+      oppositeVgs: workOppositeVgs,
       pLossDirectW,
       gateIdx: lastCyc.nextRIdx,
       searchStartIdx: endSearchStart,
@@ -559,9 +627,9 @@ export function analyzeMosWaveformLoss(
     // Synchronize whole-cycle window & reverse-recovery events to oppositeVgs (preferred) or Vds transitions.
     let syncAnchors: number[] = [];
     let syncSourceLabel = 'Vds 换流周期';
-    if (oppositeVgs && oppositeVgs.length === len) {
+    if (workOppositeVgs && workOppositeVgs.length === len) {
       try {
-        const oppEdges = detectVgsHysteresisEdges(oppositeVgs, { allowFlatGate: true });
+        const oppEdges = detectVgsHysteresisEdges(workOppositeVgs, { allowFlatGate: true });
         if (!oppEdges.isFlatGate && oppEdges.risingEdges.length >= 1) {
           syncAnchors = oppEdges.risingEdges;
           syncSourceLabel = '互补门极 PWM 周期';
@@ -570,7 +638,7 @@ export function analyzeMosWaveformLoss(
         // fall back to Vds transitions
       }
     }
-    const passiveVds = detectPassiveVdsTransitions(vds, vBusSteadyV);
+    const passiveVds = detectPassiveVdsTransitions(workVds, vBusSteadyV);
     if (syncAnchors.length === 0 && passiveVds.risingEdges.length >= 1) {
       syncAnchors = passiveVds.risingEdges;
     }
@@ -614,8 +682,8 @@ export function analyzeMosWaveformLoss(
           id: events.length,
           cycleIndex: c,
           time,
-          vds,
-          ids,
+          vds: workVds,
+          ids: workIds,
           pLossDirectW,
           anchorIdx: curIdx,
           searchStartIdx: w0,
@@ -636,8 +704,8 @@ export function analyzeMosWaveformLoss(
         id: -1,
         cycleIndex: cycleCount,
         time,
-        vds,
-        ids,
+        vds: workVds,
+        ids: workIds,
         pLossDirectW,
         anchorIdx: lastAnchor,
         searchStartIdx: midpointIdx(prevAnchor, lastAnchor),
@@ -660,8 +728,8 @@ export function analyzeMosWaveformLoss(
         id: 0,
         cycleIndex: 0,
         time,
-        vds,
-        ids,
+        vds: workVds,
+        ids: workIds,
         pLossDirectW,
         anchorIdx: rrAnchors[0],
         searchStartIdx: 0,
@@ -679,7 +747,9 @@ export function analyzeMosWaveformLoss(
     );
   } else if (isFlatGate) {
     warnings.push(
-      `门极始终处于常通状态（Vgs≈${vgsHighV.toFixed(1)}V，无开关边沿），已按全区间导通损耗直接积分。`
+      isPmos
+        ? `检测到 PMOS 负极性常通波形（Vgs≈${vgsHighV.toFixed(1)}V，|Vgs|≈${workVgsHighV.toFixed(1)}V，无开关边沿），已按全区间 100% 导通损耗直接积分。`
+        : `门极始终处于常通状态（Vgs≈${vgsHighV.toFixed(1)}V，无开关边沿），已按全区间导通损耗直接积分。`
     );
   } else {
     // Fewer than 2 periodic cycles (e.g. 2-pulse DPT or single-pulse capture): evaluate all detected edges
@@ -711,10 +781,10 @@ export function analyzeMosWaveformLoss(
         cycleIndex: cycleCounter,
         type: edge.type,
         time,
-        vgs,
-        vds,
-        ids,
-        oppositeVgs,
+        vgs: workVgs,
+        vds: workVds,
+        ids: workIds,
+        oppositeVgs: workOppositeVgs,
         pLossDirectW,
         gateIdx: edge.gateIdx,
         searchStartIdx: w0,
@@ -734,14 +804,14 @@ export function analyzeMosWaveformLoss(
   }
 
   const reintegrateEvent = (ev: SwitchingEventResult) => {
-    const bd = integratePowerAreaBreakdownExact(time, vds, ids, ev.tStart, ev.tEnd);
+    const bd = integratePowerAreaBreakdownExact(time, workVds, workIds, ev.tStart, ev.tEnd);
     if (Number.isFinite(bd.energySignedJ)) {
       ev.energySignedJ = bd.energySignedJ;
       ev.energyPositiveJ = bd.energyPositiveJ;
       ev.energyNegativeJ = bd.energyNegativeJ;
     }
-    const vs = sampleAlignedSeriesLinear(time, vds, ev.tStart);
-    const ve = sampleAlignedSeriesLinear(time, vds, ev.tEnd);
+    const vs = sampleAlignedSeriesLinear(time, workVds, ev.tStart);
+    const ve = sampleAlignedSeriesLinear(time, workVds, ev.tEnd);
     if (Number.isFinite(vs)) ev.vdsStartV = vs;
     if (Number.isFinite(ve)) ev.vdsEndV = ve;
     if (opts.eventParams?.evalDeltaEossUj && Number.isFinite(ev.vdsStartV) && Number.isFinite(ev.vdsEndV)) {
@@ -845,9 +915,9 @@ export function analyzeMosWaveformLoss(
     if (ev.tStart > cursorT + 1e-15) {
       const gapSegs = partitionNonSwitchingGap(
         time,
-        vgs,
-        vds,
-        ids,
+        workVgs,
+        workVds,
+        workIds,
         cursorT,
         ev.tStart,
         ev.cycleIndex,
@@ -877,9 +947,9 @@ export function analyzeMosWaveformLoss(
     const lastEv = events.length > 0 ? events[events.length - 1] : null;
     const tailSegs = partitionNonSwitchingGap(
       time,
-      vgs,
-      vds,
-      ids,
+      workVgs,
+      workVds,
+      workIds,
       cursorT,
       analysisEndT,
       lastEv ? lastEv.cycleIndex : 0,
@@ -989,6 +1059,8 @@ export function analyzeMosWaveformLoss(
     completeCycleCount: effectiveCompleteCycleCount,
     detectedFswHz,
     isPassiveBodyDiode,
+    isContinuousStaticOn,
+    detectedPolarity: isPmos ? 'pmos' : 'nmos',
     events,
     intervals,
     eTotalSignedJ,

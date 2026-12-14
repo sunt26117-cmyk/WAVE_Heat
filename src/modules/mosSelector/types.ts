@@ -9,6 +9,8 @@ export type TopologyType =
 export type BridgeSide = 'HIGH_SIDE' | 'LOW_SIDE';
 export type SingleSwitchLoadType = 'INDUCTIVE' | 'RESISTIVE' | 'RL';
 export type DriveMode = 'CC' | 'VR';
+export type ChannelType = 'N-Channel' | 'P-Channel';
+export type VgsDriveMode = 'MANUAL' | 'VBUS_CLAMP';
 export type ParamSource = 'orig' | 'derived' | 'missing';
 export type VerdictStatus = 'PASS' | 'WARN' | 'FAIL' | 'N/A';
 export type EvalChannel = 'min' | 'typ' | 'max';
@@ -55,6 +57,8 @@ export interface MosfetDevice {
     package?: string;
     channel_type?: string;
     vds_max_V: number;
+    /** 额定绝对最大栅源电压 |Vgs_max| (V)，用于 12V 高母线/抛负载过驱安全校核 */
+    vgs_max_V?: number;
     id_max_25C_A?: number;
     aec_q101?: boolean;
   };
@@ -128,8 +132,16 @@ export interface OperatingConfig {
   /** 死区时间 t_dead (ns) — Min(直通校验与最小损耗) / Typ / Max(最劣功耗) */
   tdeadNs: BoundedParam;
   driveMode: DriveMode;
-  /** 栅极驱动电压 Vgs (V) — Min(最劣导通/开关) / Typ / Max(最快开通/最小损耗) */
+  /** 栅极驱动电压配置模式：MANUAL 手动三值 | VBUS_CLAMP 随 Vbus 稳压管钳位联动 */
+  vgsDriveMode?: VgsDriveMode;
+  /** 栅极驱动电压 |Vgs| (V) — Min(最劣导通/开关) / Typ / Max(最快开通/最小损耗) */
   vgs: BoundedParam;
+  /** 随 Vbus 钳位联动时的稳压管钳位电压 V_zener (V) — Min/Typ/Max */
+  vgsClampZener?: BoundedParam;
+  /** 随 Vbus 钳位联动时的下拉通路压降 V_drop (V，如三极管/MOS 饱和压降) */
+  vgsClampDropV?: number;
+  /** 随 Vbus 钳位联动时的电阻分压系数 k_div (0.05 ~ 1.0，默认 1.0 直拉) */
+  vgsClampDivider?: number;
   /** 恒流预驱拉电流 I_source (mA) — Min/Typ/Max */
   iSourceMa: BoundedParam;
   /** 恒流预驱灌电流 I_sink (mA) — Min/Typ/Max */
@@ -226,6 +238,12 @@ export interface GateDriveResult {
   rTotOff: number;
   vgsTooLow: boolean;
   vgsLowOverdrive: boolean;
+  /** 实际生效的栅压模式（手动或 Vbus 钳位联动） */
+  vgsDriveModeUsed?: VgsDriveMode;
+  /** 生效 |Vgs_eff| 的来源说明（如冷启动低母线受限 / Zener 钳位 / 手动输入） */
+  vgsSourceNote?: string;
+  /** 在 Vbus 钳位联动模式下当前角点是否进入齐纳钳位区 */
+  vgsClampedByZener?: boolean;
   /** 便于校核展示所选用的外部驱动参数值 */
   usedParamsDesc: string;
 }
@@ -308,6 +326,10 @@ export interface ChannelResult {
   feasibleMaxNote: string | null;
   /** 当前工况适用但器件缺失未计入的参数（区分缺失与已知为 0） */
   missingAppliedParams: ('Qrr' | 'Qoss')[];
+  /** 是否为 P 沟道器件（内部按正幅值求解） */
+  isPmos?: boolean;
+  /** 单管导通压降幅值 |Vds_on| = |I_mos| × Rds(on) (V) */
+  vdsOnDropV?: number;
   vsdTj: number;
   /** 单管 100% 直通功耗 (W) */
   pBypass: number;
@@ -359,6 +381,11 @@ export interface AutomotiveDeratingCheck {
   vdsMessage: string;
   vgsStatus: VerdictStatus;
   vgsMessage: string;
+  /** 器件额定 |Vgs_max| (V) 与高母线实际施加峰值 |Vgs_peak| (V) 的过驱安全校核 */
+  vgsMaxRatingV?: number;
+  vgsPeakAppliedV?: number;
+  vgsOverdriveStatus?: VerdictStatus;
+  vgsOverdriveMessage?: string;
   pwmTimingStatus: VerdictStatus;
   pwmTimingMessage: string;
   overallStatus: VerdictStatus;
@@ -366,6 +393,10 @@ export interface AutomotiveDeratingCheck {
 
 export interface EvaluationResult {
   error: string | null;
+  /** 是否为 P 沟道器件 */
+  isPmos?: boolean;
+  /** PMOS 仅支持常通/防反接直通工况；处于 PWM 拓扑时为 true（拦截 PWM 开关功耗，保留直通参考） */
+  pmosStaticOnlyBlocked?: boolean;
   p: ResolvedMosParams;
   min?: ChannelResult;
   typ?: ChannelResult;

@@ -4,6 +4,7 @@ import type { MosfetDevice, OperatingConfig, RdsOnPoint, RdsTempPoint } from '..
 import { AI_EXTRACTION_PROMPT, DEFAULT_DEVICES } from '../../modules/mosSelector/presets';
 import { isNum, resolveMosParams } from '../../modules/mosSelector/wccaEngine';
 import { collectMissingDeviceFields, parseImportedMosJson } from '../../modules/mosSelector/jsonImport';
+import { formatSignedRating, isPmosDevice, normalizeChannelType } from '../../modules/mosSelector/polarity';
 import { SourceText } from './StatusText';
 import { saveFileDesktopAware } from '../../modules/desktopBridge';
 
@@ -58,10 +59,23 @@ export function LibraryTab({
   } | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedDeviceJson, setCopiedDeviceJson] = useState(false);
+  const [channelFilter, setChannelFilter] = useState<'ALL' | 'N' | 'P'>('ALL');
 
   const mos = devices[activeIdx] || devices[0];
+  const isActivePmos = isPmosDevice(mos);
   const resolved = useMemo(() => resolveMosParams(mos, cfg), [mos, cfg]);
   const liveMissingFields = useMemo(() => collectMissingDeviceFields(mos), [mos]);
+  const nCount = useMemo(() => devices.filter((d) => !isPmosDevice(d)).length, [devices]);
+  const pCount = devices.length - nCount;
+  const filteredDevices = useMemo(
+    () =>
+      devices
+        .map((d, idx) => ({ d, idx, isPmos: isPmosDevice(d) }))
+        .filter((item) =>
+          channelFilter === 'ALL' ? true : channelFilter === 'P' ? item.isPmos : !item.isPmos,
+        ),
+    [devices, channelFilter],
+  );
 
   const copyTextToClipboard = async (text: string) => {
     try {
@@ -172,6 +186,7 @@ export function LibraryTab({
         package: 'TDSON-8',
         channel_type: 'N-Channel',
         vds_max_V: 40,
+        vgs_max_V: 20,
         id_max_25C_A: 100,
         aec_q101: true,
       },
@@ -399,9 +414,46 @@ export function LibraryTab({
             </div>
           </div>
 
+          {/* 沟道类型筛选 */}
+          <div
+            role="group"
+            aria-label="按沟道类型筛选本地器件库"
+            className="grid grid-cols-3 gap-1 p-0.5 bg-well rounded-md border border-line"
+          >
+            {(
+              [
+                ['ALL', `全部 (${devices.length})`],
+                ['N', `N-MOS (${nCount})`],
+                ['P', `P-MOS (${pCount})`],
+              ] as const
+            ).map(([k, label]) => {
+              const active = channelFilter === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setChannelFilter(k)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-elevated text-fg font-semibold border border-line-strong'
+                      : 'text-fg-secondary hover:text-fg border border-transparent'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="space-y-1.5 max-h-[290px] overflow-y-auto pr-0.5">
-            {devices.map((d, i) => {
+            {filteredDevices.map(({ d, idx: i, isPmos }) => {
               const selected = i === activeIdx;
+              const vdsLabel = formatSignedRating(d.meta.vds_max_V, isPmos, 'V');
+              const idLabel =
+                d.meta.id_max_25C_A != null
+                  ? formatSignedRating(d.meta.id_max_25C_A, isPmos, 'A')
+                  : '?A';
               return (
                 <div
                   key={d.meta.part_number + i}
@@ -420,7 +472,11 @@ export function LibraryTab({
                       {d.meta.part_number}
                     </div>
                     <div className="text-[11px] text-fg-muted font-mono truncate">
-                      {d.meta.manufacturer || '—'} · {d.meta.package || '—'} · {d.meta.vds_max_V}V / {d.meta.id_max_25C_A ?? '?'}A
+                      <span className={isPmos ? 'text-accent font-semibold' : ''}>
+                        {isPmos ? 'P-Ch' : 'N-Ch'}
+                      </span>
+                      {' · '}
+                      {d.meta.manufacturer || '—'} · {d.meta.package || '—'} · {vdsLabel} / {idLabel}
                     </div>
                   </button>
                   {devices.length > 1 && (
@@ -445,7 +501,7 @@ export function LibraryTab({
               className="inline-flex items-center gap-1 text-[11.5px] text-fg-muted hover:text-fg cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" aria-hidden="true" />
-              <span>恢复默认 5 颗车规示例管</span>
+              <span>恢复默认车规示例管 (5N+3P)</span>
             </button>
           </div>
         </section>
@@ -582,9 +638,9 @@ export function LibraryTab({
           </button>
         </div>
 
-        {/* 基础 Meta 编辑（全量字段） */}
-        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-2.5 items-end">
-          <div className="flex flex-col gap-1 md:col-span-2">
+        {/* 基础 Meta 编辑（全量字段，含沟道类型与 |Vgs_max|） */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 items-end">
+          <div className="flex flex-col gap-1">
             <label htmlFor="edit_part_number" className="text-[11px] font-medium text-fg-secondary">
               型号 Part Number
             </label>
@@ -625,18 +681,28 @@ export function LibraryTab({
             <label htmlFor="edit_channel_type" className="text-[11px] font-medium text-fg-secondary">
               沟道类型
             </label>
-            <input
+            <select
               id="edit_channel_type"
-              type="text"
-              value={mos.meta.channel_type || ''}
-              onChange={(e) => updateMeta({ channel_type: e.target.value })}
-              placeholder="N-Channel"
-              className="rounded-md border border-line-strong px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
-            />
+              value={normalizeChannelType(mos.meta.channel_type, mos.meta.vds_max_V)}
+              onChange={(e) => {
+                const nextType = e.target.value as 'N-Channel' | 'P-Channel';
+                const absVds = Math.abs(mos.meta.vds_max_V || 40);
+                const absId = mos.meta.id_max_25C_A != null ? Math.abs(mos.meta.id_max_25C_A) : undefined;
+                updateMeta({
+                  channel_type: nextType,
+                  vds_max_V: nextType === 'P-Channel' ? -absVds : absVds,
+                  id_max_25C_A: absId !== undefined ? (nextType === 'P-Channel' ? -absId : absId) : undefined,
+                });
+              }}
+              className="rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 font-mono text-xs text-fg focus:border-accent focus:outline-none"
+            >
+              <option value="N-Channel">N-Channel (NMOS)</option>
+              <option value="P-Channel">P-Channel (PMOS · 仅直通)</option>
+            </select>
           </div>
           <div className="flex flex-col gap-1">
             <label htmlFor="edit_vds_max" className="text-[11px] font-medium text-fg-secondary">
-              Vds_max (V)
+              Vds_max (V){isActivePmos ? ' · 负值' : ''}
             </label>
             <input
               id="edit_vds_max"
@@ -650,8 +716,26 @@ export function LibraryTab({
             />
           </div>
           <div className="flex flex-col gap-1">
+            <label htmlFor="edit_vgs_max" className="text-[11px] font-medium text-fg-secondary">
+              |Vgs_max| 栅压上限 (V)
+            </label>
+            <input
+              id="edit_vgs_max"
+              type="number"
+              min={1}
+              step={1}
+              value={mos.meta.vgs_max_V ?? ''}
+              placeholder="20"
+              onChange={(e) => {
+                const v = parseNullableNumber(e.target.value);
+                updateMeta({ vgs_max_V: v !== null ? Math.abs(v) : undefined });
+              }}
+              className="rounded-md border border-line-strong px-2.5 py-1.5 font-mono text-xs tabular-nums text-fg focus:border-accent focus:outline-none"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
             <label htmlFor="edit_id_max" className="text-[11px] font-medium text-fg-secondary">
-              Id_25°C (A)
+              Id_25°C (A){isActivePmos ? ' · 负值' : ''}
             </label>
             <input
               id="edit_id_max"
@@ -665,26 +749,37 @@ export function LibraryTab({
               className="rounded-md border border-line-strong px-2.5 py-1.5 font-mono text-xs tabular-nums text-fg focus:border-accent focus:outline-none"
             />
           </div>
+          <div className="flex items-center pb-1.5">
+            <label className="inline-flex items-center gap-1.5 text-xs text-fg-secondary cursor-pointer select-none">
+              <input
+                id="edit_aec_q101"
+                type="checkbox"
+                checked={Boolean(mos.meta.aec_q101)}
+                onChange={(e) => updateMeta({ aec_q101: e.target.checked })}
+                className="rounded border-line-strong text-accent focus:ring-blue-600"
+              />
+              <span>AEC-Q101 车规</span>
+            </label>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <label className="inline-flex items-center gap-1.5 text-fg-secondary cursor-pointer select-none">
-            <input
-              id="edit_aec_q101"
-              type="checkbox"
-              checked={Boolean(mos.meta.aec_q101)}
-              onChange={(e) => updateMeta({ aec_q101: e.target.checked })}
-              className="rounded border-line-strong text-accent focus:ring-blue-600"
-            />
-            <span>AEC-Q101 车规认证</span>
-          </label>
+          {isActivePmos ? (
+            <div className="text-[11.5px] text-fg-secondary font-mono">
+              PMOS 仅做 100% 直通评估 · 规格书负值自动按幅值归算 · 动态开关/反向恢复项留空不告警
+            </div>
+          ) : (
+            <div className="text-[11.5px] text-fg-muted">
+              NMOS 支持全拓扑 PWM 开关损耗与直通导通评估
+            </div>
+          )}
           {liveMissingFields.length > 0 ? (
             <div className="text-[11.5px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded px-2.5 py-1">
               当前器件尚缺 <span className="font-mono font-semibold">{liveMissingFields.length}</span> 项参数（已在下方高亮并列于审计区）
             </div>
           ) : (
             <div className="text-[11.5px] text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60 rounded px-2.5 py-1">
-              全部核心与扩展 JSON 参数均已录齐
+              {isActivePmos ? 'PMOS 直通核心参数均已录齐' : '全部核心与扩展 JSON 参数均已录齐'}
             </div>
           )}
         </div>
@@ -694,7 +789,7 @@ export function LibraryTab({
           <table className="w-full border-collapse text-xs">
             <thead>
               <tr className="bg-panel border-b border-line text-fg-secondary">
-                <th className="py-2 px-3 text-left font-semibold">电性参数项</th>
+                <th className="py-2 px-3 text-left font-semibold">电性参数项{isActivePmos ? '（按幅值展示）' : ''}</th>
                 <th className="py-2 px-2 text-right font-semibold">Min</th>
                 <th className="py-2 px-2 text-right font-semibold">Typ</th>
                 <th className="py-2 px-2 text-right font-semibold">Max</th>
@@ -703,6 +798,12 @@ export function LibraryTab({
             </thead>
             <tbody className="divide-y divide-line">
               {tripletRows.map((row) => {
+                const isPmosExemptRow =
+                  isActivePmos &&
+                  (row.path.sec === 'dynamic_params' ||
+                    row.path.key === 'trr_ns' ||
+                    row.path.key === 'qrr_nC' ||
+                    row.path.key === 'rg_int_Ohm');
                 const worstSrc =
                   row.obj.srcTyp === 'missing' || row.obj.srcMax === 'missing'
                     ? 'missing'
@@ -711,18 +812,20 @@ export function LibraryTab({
                       : 'orig';
 
                 return (
-                  <tr key={row.label} className="hover:bg-hover/70">
+                  <tr key={row.label} className={`hover:bg-hover/70 ${isPmosExemptRow ? 'opacity-70' : ''}`}>
                     <td className="py-1.5 px-3 text-fg">{row.label}</td>
                     {(['min', 'typ', 'max'] as const).map((k) => {
                       const val = row.obj[k];
                       const src =
                         k === 'min' ? row.obj.srcMin : k === 'typ' ? row.obj.srcTyp : row.obj.srcMax;
                       const cellBg =
-                        src === 'orig'
+                        isPmosExemptRow && src !== 'orig'
                           ? 'bg-elevated'
-                          : src === 'derived'
-                            ? 'bg-amber-50 dark:bg-amber-950/35/80'
-                            : 'bg-rose-50 dark:bg-rose-950/35';
+                          : src === 'orig'
+                            ? 'bg-elevated'
+                            : src === 'derived'
+                              ? 'bg-amber-50 dark:bg-amber-950/35/80'
+                              : 'bg-rose-50 dark:bg-rose-950/35';
                       return (
                         <td key={k} className={`py-1 px-2 text-right ${cellBg}`}>
                           <input
@@ -730,7 +833,7 @@ export function LibraryTab({
                             type="number"
                             step="any"
                             value={isNum(val) ? Number(val.toFixed(3)) : ''}
-                            placeholder="null"
+                            placeholder={isPmosExemptRow ? '—' : 'null'}
                             onChange={(e) => updateTriplet(row.path, k, e.target.value)}
                             className="w-20 rounded-sm border border-line-strong bg-elevated/95 px-1.5 py-0.5 text-right font-mono text-xs tabular-nums focus:border-accent focus:outline-none"
                           />
@@ -738,7 +841,11 @@ export function LibraryTab({
                       );
                     })}
                     <td className="py-1.5 px-3 text-center">
-                      <SourceText src={worstSrc} />
+                      {isPmosExemptRow && worstSrc !== 'orig' ? (
+                        <span className="font-mono text-[11px] text-fg-muted">直通无需</span>
+                      ) : (
+                        <SourceText src={worstSrc} />
+                      )}
                     </td>
                   </tr>
                 );

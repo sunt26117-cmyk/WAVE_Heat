@@ -121,12 +121,16 @@ function findMatchingPresetId(cfg: OperatingConfig): string | null {
   }
   for (const preset of AUTOMOTIVE_PRESETS) {
     const c = preset.config;
+    const presetVgsMode = c.vgsDriveMode ?? 'MANUAL';
     if (
       c.topology === cfg.topology &&
-      c.driveMode === cfg.driveMode &&
+      presetVgsMode === cfg.vgsDriveMode &&
+      (c.topology === 'STATIC_SWITCH' || c.driveMode === cfg.driveMode) &&
       c.iload?.typ === cfg.iload.typ &&
       c.fswKhz === cfg.fswKhz &&
-      c.vgs?.typ === cfg.vgs.typ
+      (presetVgsMode === 'VBUS_CLAMP'
+        ? c.vgsClampZener?.typ === cfg.vgsClampZener?.typ
+        : c.vgs?.typ === cfg.vgs.typ)
     ) {
       return preset.id;
     }
@@ -279,7 +283,12 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   };
 
   const handleApplyPreset = (preset: AutomotivePreset) => {
-    const nextCfg = { ...cfg, dynoModulation: undefined, ...structuredClone(preset.config) };
+    const nextCfg = {
+      ...cfg,
+      dynoModulation: undefined,
+      vgsDriveMode: 'MANUAL' as const,
+      ...structuredClone(preset.config),
+    };
     const nextSweep = sanitizeSweepRange(preset.sweep);
     setAppliedDynoFp(null);
     deviceExchange.send();
@@ -289,6 +298,22 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     setCommittedSweepRange(nextSweep);
     setActivePresetId(preset.id);
     setActiveSavedConfigId(null);
+  };
+
+  const handleSwitchToStatic = () => {
+    const nextCfg: OperatingConfig = {
+      ...cfg,
+      topology: 'STATIC_SWITCH',
+      fswKhz: 0,
+      dynoModulation: undefined,
+    };
+    setAppliedDynoFp(null);
+    deviceExchange.send();
+    setCfg(nextCfg);
+    setCommittedCfg(structuredClone(nextCfg));
+    setActivePresetId(findMatchingPresetId(nextCfg));
+    setActiveSavedConfigId(null);
+    onNotify('已切换至「常通电子开关 / 防反接（100% 直通）」拓扑并刷新 WCCA 计算', 'info');
   };
 
   const handleSaveSidebarConfig = (name: string) => {
@@ -555,7 +580,9 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
       onSendTabToScope(edgeOverlay(tab,built.tab,id,!packet.options.falling));
     } else onSendTabToScope(built.tab);
     onNotify(
-      `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · ${packet.options.six?'三相窗口合计':''}交叠 ${built.summary.overlapW.toFixed(3)} W`,
+      packet.topology === 'STATIC_SWITCH'
+        ? `已推送 ${built.summary.partNumber} (${packet.polarity === 'P' ? 'PMOS 负极性直通' : '常通直通'} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：导通功耗 ${built.summary.pAvgEstW.toFixed(3)} W`
+        : `已推送 ${built.summary.partNumber} (${built.summary.model} · ${built.summary.cornerLabel}) ${built.summary.traceCount} 条波形至示波器：${built.summary.sampleCount.toLocaleString()} 点 · ${packet.options.six?'三相窗口合计':''}交叠 ${built.summary.overlapW.toFixed(3)} W`,
       'info',
     );
     return true;
@@ -848,6 +875,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           <div className="flex flex-col lg:flex-row gap-4 items-start">
             <ConfigSidebar
               cfg={cfg}
+              activeDevice={devices[safeActiveIdx]}
               activePresetId={activePresetId}
               savedConfigs={savedConfigs}
               activeSavedConfigId={activeSavedConfigId}
@@ -877,6 +905,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   onRunCompute={handleRunCompute}
                   onInspectDevice={handleInspectDevice}
                   onExportMultiPiExcel={handleExportMultiPiExcel}
+                  onSwitchToStatic={handleSwitchToStatic}
                 />
               )}
 
@@ -890,6 +919,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   onRunCompute={handleRunCompute}
                   onSelectActive={(idx) => setActiveIdx(idx)}
                   onPushWavePacket={handlePushWavePacket}
+                  onSwitchToStatic={handleSwitchToStatic}
                 />
               )}
 

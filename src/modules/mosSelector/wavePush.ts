@@ -1,9 +1,10 @@
 import { bridgeLossAudit } from './bridgeLossAudit';
 import { evaluateDevice } from './wccaEngine';
 import {captureSix} from './sixSwitch';
+import { isPmosDevice } from './polarity';
 import type { BridgeSide, ChannelResult, EvalChannel, MosfetDevice, OperatingConfig, TopologyType } from './types';
 import { captureMos, type WaveOptions } from './mosWaveform';
-import type { Capture } from './waveform/engine';
+import type { Capture, Trace } from './waveform/engine';
 
 export interface PushOptions extends WaveOptions {
   /** Whether to push all three Min / Typ / Max corners together for overlay comparison */
@@ -31,11 +32,25 @@ export interface WavePacket {
   version: '1.0';
   createdAt: string;
   partNumber: string;
+  polarity?: 'N' | 'P';
   topology: TopologyType;
   side?: BridgeSide;
   fswKhz: number;
   options: PushOptions;
   runs: WavePacketRun[];
+}
+
+function negateTraceIfPmos(trace: Trace): Trace {
+  // Power traces stay positive because (-Vds) * (-Id) = +P.
+  if (trace.unit === 'W' || trace.name.startsWith('P_') || trace.name === 'DeadTime') {
+    return trace;
+  }
+  const negated = new Float32Array(trace.v.length);
+  for (let i = 0; i < trace.v.length; i++) {
+    const val = trace.v[i];
+    negated[i] = val === 0 ? 0 : -val;
+  }
+  return { ...trace, v: negated };
 }
 
 export const WAVE_PUSH_EVENT = 'mos-wcca-wave-push';
@@ -45,6 +60,11 @@ export function buildWavePacket(
   cfg: OperatingConfig,
   options: PushOptions,
 ): WavePacket {
+  const pmos = isPmosDevice(device);
+  if (pmos && cfg.topology !== 'STATIC_SWITCH') {
+    throw new Error('PMOS 仅支持常通/防反接（100% 直通）稳态波形推送，请将拓扑切换至「常通电子开关」。');
+  }
+
   const modulation = options.six && cfg.topology === 'THREE_PHASE_SVPWM' ? {
     depth: options.depth ?? cfg.dynoModulation?.normalizedDepth ?? .8,
     phase: options.phase ?? cfg.dynoModulation?.phaseOffsetDeg ?? 0,
@@ -65,13 +85,22 @@ export function buildWavePacket(
       })[ch];
       if (low) lossAudit = bridgeLossAudit(res.capture, high, low, ch, options.model);
     }
+    const capture = pmos
+      ? {
+          ...res.capture,
+          traces: res.capture.traces.map(negateTraceIfPmos),
+        }
+      : res.capture;
+    const warnings = pmos
+      ? [...res.warnings, 'PMOS 真实负极性直通稳态波形（Vgs / Vds / Id ≤ 0，瞬时功耗 P ≥ 0）。']
+      : res.warnings;
     return {
       lossAudit,
       channel: ch,
-      capture: res.capture,
+      capture,
       reference: res.reference,
       referenceOverlapW: res.reference.parts.pSw,
-      warnings: res.warnings,
+      warnings,
     };
   });
 
@@ -80,6 +109,7 @@ export function buildWavePacket(
     version: '1.0',
     createdAt: new Date().toISOString(),
     partNumber: device.meta.part_number || 'MOSFET',
+    polarity: pmos ? 'P' : 'N',
     topology: cfg.topology,
     side: cfg.topology === 'HALF_BRIDGE_SYNC' ? cfg.bridgeSide : undefined,
     fswKhz: cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz,

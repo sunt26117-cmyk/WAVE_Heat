@@ -159,6 +159,8 @@ export interface WaveformChannel {
   compareRole?: 'target' | 'ref' | 'diff';
   /** Monotonic counter incremented when channel samples/timebase are mutated in-place for render cache invalidation. */
   dataVersion?: number;
+  /** MOSFET channel polarity hint ('N' for NMOS, 'P' for PMOS negative-polarity waveforms). */
+  mosPolarity?: 'N' | 'P';
 }
 
 export type PlotMode = 'time' | 'frequency' | 'xy';
@@ -396,6 +398,7 @@ export interface TabState {
   /** Preferred WCCA corner for deterministic thermal mapping. */
   mosSignalPrefix?: string;
   mosSide?: 'HIGH_SIDE' | 'LOW_SIDE';
+  mosPolarity?: 'N' | 'P';
   mosLossAudit?: string;
   id: string;
   fileName: string;

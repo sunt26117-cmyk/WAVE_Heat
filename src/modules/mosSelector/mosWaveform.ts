@@ -1,4 +1,5 @@
 import {localDutyPct} from '../../shared/modulation';
+import { isPmosDevice } from './polarity';
 import type { EvalChannel, MosfetDevice, OperatingConfig } from './types';
 import { evaluateDevice } from './wccaEngine';
 import { simulate, type WaveInput } from './waveform/engine';
@@ -32,6 +33,9 @@ function localConfig(cfg: OperatingConfig, { angleDeg }: WaveOptions, lowDuty?: 
 
 /** Only this adapter knows the host MOS schema. No browser state or file format involved. */
 export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, options = defaultWaveOptions) {
+  if (isPmosDevice(device) && cfg.topology !== 'STATIC_SWITCH') {
+    throw new Error('PMOS 仅支持常通/防反接（100% 直通）稳态波形推送，请将拓扑切换至「常通电子开关」。');
+  }
   const { channel, model } = options;
   const lowSelected = cfg.topology === 'HALF_BRIDGE_SYNC' && cfg.bridgeSide === 'LOW_SIDE';
   const original = lowSelected ? evaluateDevice(device, cfg) : undefined;

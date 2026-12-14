@@ -84,7 +84,7 @@ function isDefaultVisibleSignal(
     sigName === 'Vds_HS' ||
     sigName === 'Id_HS' ||
     sigName === 'P_HS' ||
-    sigName === 'P_overlap'
+    (sigName === 'P_overlap' && packet.topology !== 'STATIC_SWITCH')
   ) {
     return true;
   }
@@ -110,6 +110,7 @@ function makeScopeChannel(
     expr?: string;
     stepLabel?: string;
     runIndex?: number;
+    mosPolarity?: 'N' | 'P';
   },
 ): WaveformChannel {
   let mn = Infinity;
@@ -151,6 +152,7 @@ function makeScopeChannel(
     mathExpression: options?.expr,
     ltspiceStepLabel: options?.stepLabel,
     ltspiceRunIndex: options?.runIndex,
+    mosPolarity: options?.mosPolarity,
     sourceChannelIds: [],
     fs,
     dt,
@@ -250,6 +252,7 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
           expr,
           stepLabel: isOverlay ? cornerTag : undefined,
           runIndex: isOverlay ? runIdx : undefined,
+          mosPolarity: packet.polarity,
         },
       );
       drawOrder.push(id);
@@ -308,10 +311,13 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
         ? 'Typ 典型'
         : 'Min 最小';
 
+  const isPmos = packet.polarity === 'P';
+
   const tab: TabState = {
     id: `mos_wcca_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     fileName,
     mosSide: packet.side,
+    mosPolarity: packet.polarity,
     mosLossAudit: packet.runs.map(run => run.lossAudit).filter(Boolean).join('\n\n') || undefined,
     mosSignalPrefix: isOverlay ? 'mos_'+primaryRun.channel+'_' : 'mos_',
     channels,
@@ -334,8 +340,8 @@ export function convertWavePacketToScopeTab(packet: WavePacket): MosWccaPushBuil
     triggerConfig: {
       enabled: false,
       channelId: triggerChannelId,
-      type: 'rising',
-      level: primaryRun.reference.gd.vthEff,
+      type: isPmos ? 'falling' : 'rising',
+      level: isPmos ? -primaryRun.reference.gd.vthEff : primaryRun.reference.gd.vthEff,
       positionPercent: 15,
     },
     fftOptions: {

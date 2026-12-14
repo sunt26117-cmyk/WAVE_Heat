@@ -2,11 +2,26 @@ import type {MosfetDevice,OperatingConfig} from '../modules/mosSelector/types';
 import {DEFAULT_DEVICES} from '../modules/mosSelector/presets';
 
 const key='mosfet_wcca_devices_v2';
+const pmosSeedFlag='mosfet_wcca_pmos_seeded_v1';
 export interface SelectedInverter {device:MosfetDevice; cfg:OperatingConfig}
 export function loadLibrary():MosfetDevice[] {
   try {
     const stored=JSON.parse(localStorage.getItem(key)??'null');
-    if (Array.isArray(stored) && stored.length && stored.every(d=>d?.meta?.part_number && d.static_params?.rds_on_table)) return stored;
+    if (Array.isArray(stored) && stored.length && stored.every(d=>d?.meta?.part_number && d.static_params?.rds_on_table)) {
+      if (!localStorage.getItem(pmosSeedFlag)) {
+        const existingParts = new Set(stored.map((d: MosfetDevice) => d.meta.part_number.toLowerCase()));
+        const pmosDefaults = DEFAULT_DEVICES.filter(
+          (d) => d.meta.channel_type === 'P-Channel' && !existingParts.has(d.meta.part_number.toLowerCase()),
+        );
+        const merged = pmosDefaults.length > 0 ? [...stored, ...structuredClone(pmosDefaults)] : stored;
+        localStorage.setItem(pmosSeedFlag, '1');
+        if (pmosDefaults.length > 0) {
+          localStorage.setItem(key, JSON.stringify(merged));
+        }
+        return merged;
+      }
+      return stored;
+    }
   } catch { /* storage disabled */ }
   return structuredClone(DEFAULT_DEVICES);
 }

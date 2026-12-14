@@ -1,4 +1,5 @@
 import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
+import { formatSignedRating, isPmosDevice, resolveEffectiveVgsBounds } from '../../modules/mosSelector/polarity';
 import { useMemo, useState } from 'react';
 import { ArrowUpDown, ExternalLink } from 'lucide-react';
 import type { DualTempSweepResult, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
@@ -20,6 +21,7 @@ interface CompareTabProps {
   onRunCompute: () => void;
   onInspectDevice: (idx: number) => void;
   onExportMultiPiExcel: () => void;
+  onSwitchToStatic?: () => void;
 }
 
 type SortKey = 'pwmMax' | 'bypassMax' | 'rdsMax' | 'fomQg' | 'verdict';
@@ -54,9 +56,13 @@ export function CompareTab({
   onRunCompute,
   onInspectDevice,
   onExportMultiPiExcel,
+  onSwitchToStatic,
 }: CompareTabProps) {
   const [sortBy, setSortBy] = useState<SortKey>('pwmMax');
+  const [channelFilter, setChannelFilter] = useState<'ALL' | 'N' | 'P'>('ALL');
   const cfg = committedCfg;
+  const effVgs = resolveEffectiveVgsBounds(cfg);
+  const isStatic = cfg.topology === 'STATIC_SWITCH';
 
   const evaluated = useMemo(() => {
     const selected = committedCompareIndices
@@ -94,8 +100,10 @@ export function CompareTab({
   }, [devices, committedCompareIndices, cfg, sortBy]);
 
   const validItems = evaluated.filter((e) => !e.res.error && e.res.max);
+  const pmosBlockedCount = validItems.filter((e) => e.res.pmosStaticOnlyBlocked).length;
   const rankablePwmItems = validItems.filter(
     (e) =>
+      !e.res.pmosStaticOnlyBlocked &&
       Number.isFinite(e.res.max?.pPwmTotal) &&
       e.res.overallVerdict !== 'FAIL',
   );
@@ -103,7 +111,8 @@ export function CompareTab({
     (e) =>
       Number.isFinite(e.res.max?.pBypass) &&
       e.res.derating?.vgsStatus !== 'FAIL' &&
-      e.res.derating?.vdsStatus !== 'FAIL',
+      e.res.derating?.vdsStatus !== 'FAIL' &&
+      e.res.derating?.vgsOverdriveStatus !== 'FAIL',
   );
 
   const bestPwm = useMemo(() => {
@@ -192,9 +201,13 @@ export function CompareTab({
                 {cfg.parallelCount > 1 ? ` (${cfg.parallelCount}颗并联)` : ''}
               </span>
               <span aria-hidden="true">·</span>
-              <span>fsw={cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz}kHz</span>
+              <span>fsw={isStatic ? 0 : cfg.fswKhz}kHz</span>
               <span aria-hidden="true">·</span>
-              <span>Vgs={cfg.vgs.min}/{cfg.vgs.typ}/{cfg.vgs.max}V</span>
+              <span>
+                {cfg.vgsDriveMode === 'VBUS_CLAMP'
+                  ? `Vbus钳位→|Vgs|=${effVgs.min.toFixed(1)}/${effVgs.typ.toFixed(1)}/${effVgs.max.toFixed(1)}V`
+                  : `|Vgs|=${effVgs.min}/${effVgs.typ}/${effVgs.max}V`}
+              </span>
               <span aria-hidden="true">·</span>
               <span>Tj={cfg.tj.min}/{cfg.tj.typ}/{cfg.tj.max}°C</span>
             </div>
@@ -220,33 +233,89 @@ export function CompareTab({
           </div>
         </div>
 
-        {/* 候选器件选择器 */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium text-fg-secondary shrink-0">选择对比 MOSFET：</span>
-          {devices.map((dev, idx) => {
-            const checked = draftCompareIndices.includes(idx);
-            return (
-              <label
-                key={dev.meta.part_number + idx}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs cursor-pointer transition-colors ${
-                  checked
-                    ? 'border-accent bg-accent/12/60 text-fg font-medium'
-                    : 'border-line bg-panel text-fg-secondary hover:border-line-strong'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => onToggleCompare(idx)}
-                  className="rounded border-line-strong text-accent focus:ring-blue-600"
-                />
-                <span className="font-mono">{dev.meta.part_number}</span>
-                <span className="text-[11px] text-fg-muted font-mono">{dev.meta.vds_max_V}V</span>
-              </label>
-            );
-          })}
+        {/* 候选器件选择器 + N/P 沟道筛选 */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-fg-secondary shrink-0">选择对比 MOSFET：</span>
+            <div
+              role="group"
+              aria-label="按沟道筛选对比 MOSFET"
+              className="inline-flex items-center p-0.5 bg-well rounded-md border border-line text-[11px]"
+            >
+              {(
+                [
+                  ['ALL', '全部'],
+                  ['N', 'N-MOS'],
+                  ['P', 'P-MOS'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={channelFilter === k}
+                  onClick={() => setChannelFilter(k)}
+                  className={`px-2 py-0.5 rounded-sm font-medium cursor-pointer transition-colors ${
+                    channelFilter === k
+                      ? 'bg-elevated text-fg font-semibold border border-line-strong'
+                      : 'text-fg-secondary hover:text-fg border border-transparent'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {devices.map((dev, idx) => {
+              const isPmos = isPmosDevice(dev);
+              if (channelFilter === 'N' && isPmos) return null;
+              if (channelFilter === 'P' && !isPmos) return null;
+              const checked = draftCompareIndices.includes(idx);
+              return (
+                <label
+                  key={dev.meta.part_number + idx}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs cursor-pointer transition-colors ${
+                    checked
+                      ? 'border-accent bg-accent/12/60 text-fg font-medium'
+                      : 'border-line bg-panel text-fg-secondary hover:border-line-strong'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onToggleCompare(idx)}
+                    className="rounded border-line-strong text-accent focus:ring-blue-600"
+                  />
+                  <span className="font-mono">{dev.meta.part_number}</span>
+                  <span className="text-[11px] text-fg-muted font-mono">
+                    {isPmos ? 'P-Ch' : 'N-Ch'} · {formatSignedRating(dev.meta.vds_max_V, isPmos, 'V')}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
         </div>
       </section>
+
+      {pmosBlockedCount > 0 && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span>
+            ▲ 当前已选 <strong className="font-mono">{pmosBlockedCount}</strong> 颗 PMOS 器件：PMOS 仅支持 100% 常通/防反接直通评估，不做 PWM 开关损耗计算（直通损耗与耐压/栅压安全校验仍正常展示）。
+          </span>
+          {onSwitchToStatic && (
+            <button
+              type="button"
+              onClick={onSwitchToStatic}
+              className="px-3 py-1 rounded-md border border-amber-600/60 bg-elevated hover:bg-hover text-fg text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              切换至常通/防反接拓扑
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 多管 25°C & 125°C 电流-稳态功耗折线图面板 */}
       <MultiMosCurvePanel
@@ -415,8 +484,12 @@ export function CompareTab({
                     validItems.length > 1;
 
                   const subStatusTags: string[] = [];
+                  if (res.pmosStaticOnlyBlocked) subStatusTags.push('仅支持直通');
                   if (res.derating.vdsStatus !== 'PASS') subStatusTags.push('耐压预警');
-                  if (res.derating.vgsStatus !== 'PASS') subStatusTags.push(res.derating.vgsStatus === 'FAIL' ? '欠驱FAIL' : '过驱预警');
+                  if (res.derating.vgsStatus !== 'PASS') subStatusTags.push(res.derating.vgsStatus === 'FAIL' ? '欠驱FAIL' : '欠驱预警');
+                  if (res.derating.vgsOverdriveStatus !== 'PASS') {
+                    subStatusTags.push(res.derating.vgsOverdriveStatus === 'FAIL' ? '栅压过驱FAIL' : '栅压预警');
+                  }
                   if (res.derating.pwmTimingStatus === 'FAIL') subStatusTags.push('脉宽FAIL');
                   else if (res.derating.pwmTimingStatus === 'WARN') subStatusTags.push('脉宽预警');
                   if (res.hasIncompleteLossData) subStatusTags.push(`缺${res.missingAppliedParams.join('/')}`);
@@ -428,7 +501,7 @@ export function CompareTab({
                         isActive ? 'bg-accent/12/35' : res.hasIncompleteLossData ? 'bg-amber-50 dark:bg-amber-950/35/35' : ''
                       }`}
                     >
-                      <td className="py-2.5 px-3 text-left max-w-[195px]">
+                      <td className="py-2.5 px-3 text-left max-w-[205px]">
                         <button
                           type="button"
                           onClick={() => onInspectDevice(idx)}
@@ -438,8 +511,17 @@ export function CompareTab({
                           <span className="group-hover:underline">{mos.meta.part_number}</span>
                           <ExternalLink className="w-3 h-3 opacity-60 group-hover:opacity-100 shrink-0" aria-hidden="true" />
                         </button>
-                        <div className="text-[11px] text-fg-muted truncate">
-                          {mos.meta.manufacturer || '—'} · {mos.meta.package || '—'} · {mos.meta.id_max_25C_A ?? '?'}A
+                        <div className="text-[11px] text-fg-muted truncate font-mono">
+                          <span className={res.isPmos ? 'text-accent font-semibold' : ''}>
+                            {res.isPmos ? 'P-Ch' : 'N-Ch'}
+                          </span>
+                          {' · '}
+                          <span className="font-sans">{mos.meta.manufacturer || '—'}</span>
+                          {' · '}
+                          {mos.meta.package || '—'} ·{' '}
+                          {mos.meta.id_max_25C_A != null
+                            ? formatSignedRating(mos.meta.id_max_25C_A, res.isPmos, 'A')
+                            : '?A'}
                         </div>
                         {res.hasIncompleteLossData && (
                           <div className="text-[10.5px] text-amber-800 dark:text-amber-300 font-medium mt-0.5">
@@ -449,7 +531,9 @@ export function CompareTab({
                       </td>
 
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-fg font-medium">{mos.meta.vds_max_V} V</div>
+                        <div className="text-fg font-medium">
+                          {formatSignedRating(mos.meta.vds_max_V, res.isPmos, ' V')}
+                        </div>
                         <div
                           className={`text-[11px] ${
                             res.derating.vdsStatus === 'FAIL'
@@ -473,21 +557,41 @@ export function CompareTab({
                       </td>
 
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-fg">{fmtNum(res.p.qg.typ, 0)} nC</div>
-                        <div className={`text-[11px] ${isBestFom ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-fg-muted'}`}>
-                          FOM {fmtNum(res.fomQg, 0)}
-                        </div>
+                        {res.isPmos ? (
+                          <>
+                            <div className="text-fg-muted">直通免评</div>
+                            <div className="text-[11px] text-fg-muted">
+                              |Vds_on| {fmtNum(res.max.vdsOnDropV, 2)}V
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="text-fg">{fmtNum(res.p.qg.typ, 0)} nC</div>
+                            <div className={`text-[11px] ${isBestFom ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-fg-muted'}`}>
+                              FOM {fmtNum(res.fomQg, 0)}
+                            </div>
+                          </>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className={`font-semibold ${isBestPwm ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
-                          {Number.isFinite(res.max.pPwmTotal) ? `${fmtNum(res.max.pPwmTotal, 2)} W` : 'N/A'}
-                        </div>
-                        <div className="text-[10.5px] text-fg-muted">
-                          {res.max.feasibleMaxPowerW !== null && !Number.isFinite(res.max.pPwmTotal)
-                            ? `可行 ${fmtNum(res.max.feasibleMaxPowerW, 2)}W`
-                            : `${fmtNum(res.min?.pPwmTotal, 2)} / ${fmtNum(res.typ.pPwmTotal, 2)}`}
-                        </div>
+                        {res.pmosStaticOnlyBlocked ? (
+                          <>
+                            <div className="font-medium text-amber-700 dark:text-amber-400">仅支持直通</div>
+                            <div className="text-[10.5px] text-fg-muted">不做 PWM 计算</div>
+                          </>
+                        ) : (
+                          <>
+                            <div className={`font-semibold ${isBestPwm ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
+                              {Number.isFinite(res.max.pPwmTotal) ? `${fmtNum(res.max.pPwmTotal, 2)} W` : 'N/A'}
+                            </div>
+                            <div className="text-[10.5px] text-fg-muted">
+                              {res.max.feasibleMaxPowerW !== null && !Number.isFinite(res.max.pPwmTotal)
+                                ? `可行 ${fmtNum(res.max.feasibleMaxPowerW, 2)}W`
+                                : `${fmtNum(res.min?.pPwmTotal, 2)} / ${fmtNum(res.typ.pPwmTotal, 2)}`}
+                            </div>
+                          </>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
@@ -495,7 +599,9 @@ export function CompareTab({
                           {Number.isFinite(res.max.pBypass) ? `${fmtNum(res.max.pBypass, 2)} W` : 'N/A'}
                         </div>
                         <div className="text-[11px] text-fg-muted">
-                          Typ {fmtNum(res.typ.pBypass, 2)}
+                          {isStatic
+                            ? `|Vds_on| ${fmtNum(res.max.vdsOnDropV, 2)}V`
+                            : `Typ ${fmtNum(res.typ.pBypass, 2)}`}
                         </div>
                       </td>
 
@@ -505,7 +611,9 @@ export function CompareTab({
                       >
                         <div className="text-fg">导 {fmtNum(res.max.parts.pCond, 2)}W</div>
                         <div className="text-[11px] text-fg-muted">
-                          开 {Number.isFinite(res.max.parts.pSw) ? `${fmtNum(res.max.parts.pSw, 2)}W` : 'N/A'}
+                          {res.pmosStaticOnlyBlocked
+                            ? '直通不计开关'
+                            : `开 ${Number.isFinite(res.max.parts.pSw) ? `${fmtNum(res.max.parts.pSw, 2)}W` : 'N/A'}`}
                         </div>
                       </td>
 
@@ -517,7 +625,7 @@ export function CompareTab({
                           </div>
                         ) : (
                           <div className="text-[10.5px] text-fg-muted font-mono mt-0.5">
-                            Vpl_max {fmtNum(res.max.gd.vplCheck, 1)}V
+                            {res.isPmos ? '直通免评' : `Vpl_max ${fmtNum(res.max.gd.vplCheck, 1)}V`}
                           </div>
                         )}
                       </td>
@@ -600,14 +708,22 @@ export function CompareTab({
                           );
                         })}
                       </div>
+                    ) : res.pmosStaticOnlyBlocked ? (
+                      <span className="px-2 text-[11px] text-amber-800 dark:text-amber-300 font-medium truncate">
+                        PMOS 仅支持 100% 直通评估（直通 Max {fmtNum(res.max!.pBypass, 2)} W，不做 PWM 计算）
+                      </span>
                     ) : (
                       <span className="px-2 text-[11px] text-rose-700 dark:text-rose-400 font-medium truncate">
                         时序/欠驱不可行 (N/A){res.max!.feasibleMaxPowerW !== null ? ` · 可行最大 ${fmtNum(res.max!.feasibleMaxPowerW, 2)}W` : ''}
                       </span>
                     )}
                   </div>
-                  <div className={`text-right font-mono text-xs font-semibold tabular-nums ${totValid ? 'text-fg' : 'text-rose-700 dark:text-rose-400'}`}>
-                    {totValid ? `${fmtNum(tot, 2)} W` : 'N/A'}
+                  <div
+                    className={`text-right font-mono text-xs font-semibold tabular-nums ${
+                      totValid ? 'text-fg' : res.pmosStaticOnlyBlocked ? 'text-amber-700 dark:text-amber-400' : 'text-rose-700 dark:text-rose-400'
+                    }`}
+                  >
+                    {totValid ? `${fmtNum(tot, 2)} W` : res.pmosStaticOnlyBlocked ? '仅直通' : 'N/A'}
                   </div>
                 </div>
               );
