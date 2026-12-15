@@ -1,0 +1,137 @@
+05 | 新增组件及两个现有文件的局部接线。复用原 Tab 2 的母线电压、转速和电流输入，原正向 Iq 校验保留。
+>>> src/components/focDyno/BenchReview.tsx
+import {useMemo,useState} from 'react'
+import type {CalibrationReport} from '../../modules/focDyno/dynoCalibrator'
+import {getEffectiveRsOhm,type MotorParams,type SinglePointResult,type RuntimeLogRow} from '../../modules/focDyno/motorPhysics'
+import {makeMap} from '../../modules/focDyno/benchMap'
+import {phaseFromDq,mechanicalPoint} from '../../modules/focDyno/benchSolve'
+import {quality} from '../../modules/focDyno/benchQuality'
+import {benchEvents,badSample} from '../../modules/focDyno/benchEvents'
+
+const fmt=(x:number|null)=>x!==null&&Number.isFinite(x)?x.toFixed(3):'—'
+const num=(s:string)=>s.trim()===''?NaN:Number(s)
+const msg=(e:unknown)=>e instanceof Error?e.message:String(e)
+export function BenchReview({report,stale,p,r,v,n,i}:{
+  report:CalibrationReport|null,stale:boolean,p:MotorParams|null|undefined,
+  r:SinglePointResult|null,v:number,n:number,i:number
+}){
+  const [fields,set]=useState({shaft:'',id:'',iq:'',delta:''})
+  const [group,confirm]=useState<CalibrationReport|null>(null)
+  const [forward,choose]=useState(false)
+  const shaft=num(fields.shaft)
+  const map=useMemo(()=>{
+    if(!report||stale||report.status==='failed'||group!==report)
+      return {error:'请确认本次有效标定的数据分组'}
+    try{return {grid:makeMap(report.evaluatedPoints,v,forward?'tNm':'iBusA')}}
+    catch(e){return {error:msg(e)}}
+  },[report,stale,group,v,forward])
+  function output(){
+    let ref:number|null=null, note=map.error??''
+    if(map.grid){
+      try{
+        const h=map.grid.find(n,forward?shaft:i)
+        ref=h.value
+        note=(h.rows.length===1?'实测命中':'三角插值')+'，测点序号 '+h.rows.map(x=>x+1).join('、')
+      }catch(e){note=msg(e)}
+    }
+    const lines=[note,'台架参考 '+fmt(ref)+(forward?' A':' N·m')]
+    if(!p) return [...lines,'请补齐电机参数']
+    try{
+      if(forward){
+        const {f,root,phase}=mechanicalPoint(v,n,shaft,p)
+        lines.push('模型母线电流 '+fmt(f.iBusEstA)+' A，估算相电流 '+fmt(phase.rms)+' A RMS',
+          '轴功率 '+fmt(f.pOutW)+' W，铜损 '+fmt(phase.copper)+' W')
+        if(root.alternate!==null) lines.push('仅预览低电流支路，另有数学根 '+fmt(root.alternate)+' A')
+        if(ref!==null) lines.push('模型减台架 '+fmt(f.iBusEstA-ref)+' A')
+      }else if(r){
+        const q=quality(r,p,report,stale,ref,num(fields.delta))
+        lines.push(q.label+' '+q.notes.join('，'),
+          '模型扭矩 '+fmt(r.tEstNm)+' N·m，模型减台架 '+fmt(q.residual)+' N·m',
+          '拟合留出 MAPE '+fmt(q.holdout)+' %，电流扰动三点扭矩范围 '+(q.range?.map(fmt).join(' ~ ')??'—')+' N·m',
+          '输入 '+fmt(r.pInW)+' W，电机电功率 '+fmt(r.pElecW)+' W，铜损 '+fmt(r.pCuW)+' W，随速损耗 '+fmt(r.p0W)+' W，轴功率 '+fmt(r.pOutW)+' W')
+      }else lines.push('请填写电压、转速和母线电流')
+      if(fields.id&&fields.iq){
+        const dq=phaseFromDq(num(fields.id),num(fields.iq),n,getEffectiveRsOhm(p))
+        lines.push('实测 dq 换算 '+(dq.rms===null?'堵转电流上界 '+fmt(dq.peak)+' A':'相电流 '+fmt(dq.rms)+' A RMS')+'，铜损 '+fmt(dq.copper)+' W')
+      }
+    }catch(e){lines.push(msg(e))}
+    return lines
+  }
+  const labels={shaft:'轴扭矩 N·m',delta:'母线电流误差 ±A',id:'实测 Id 峰值 A',iq:'实测 Iq 峰值 A'}
+  return <section className="dyno-card space-y-3 p-4">
+    <h3>台架对照 · 复用上方电压和转速 · Id=0 稳态模型</h3>
+    {(!report||stale||report.status!=='ok')&&<p role="alert">标定缺失、过期或有警告，仅供复核</p>}
+    <label><input type="checkbox" disabled={!report||stale||report.status==='failed'}
+      checked={!!report&&group===report&&!stale}
+      onChange={e=>confirm(e.target.checked?report:null)}/> 确认同一电机、温度档和控制策略</label>
+    <div><select value={Number(forward)} onChange={e=>choose(e.target.value==='1')}>
+      <option value="0">从母线电流查扭矩</option><option value="1">从轴扭矩查母线电流</option>
+    </select></div>
+    <div className="grid gap-2 md:grid-cols-2">
+      {(Object.keys(labels) as (keyof typeof labels)[]).map(k=>
+        <label key={k}>{labels[k]} <input className="dyno-well w-full" type="number" step="any"
+          value={fields[k]} onChange={e=>set({...fields,[k]:e.target.value})}/></label>)}
+    </div>
+    <div aria-live="polite">{output().map((x,j)=><p key={j}>{x}</p>)}</div>
+  </section>
+}
+
+export function BenchTimeline({rows}:{rows:RuntimeLogRow[]}){
+  const [ms,set]=useState('50')
+  const [limit,more]=useState(30)
+  const summary=useMemo(()=>{
+    try{return {events:benchEvents(rows,num(ms)/1000,num(ms)/1000)}}
+    catch(e){return {error:msg(e)}}
+  },[rows,ms])
+  return <section className="dyno-card p-4">
+    <label>事件确认和恢复时间 ms <input type="number" min="0" value={ms}
+      onChange={e=>set(e.target.value)}/></label>
+    <p>无效采样 {rows.filter(badSample).length} 点，事件 {summary.events?.length??0} 条 {summary.error}</p>
+    <div className="overflow-auto"><table className="w-full text-left">
+      <thead><tr>{['事件','起点 s','末次 s','持续 s','峰值 |Ibus| A'].map(x=><th key={x}>{x}</th>)}</tr></thead>
+      <tbody>{summary.events?.slice(0,limit).map((e,j)=>
+        <tr key={j}><td>{e.name}{e.open?'（未恢复）':''}</td><td>{fmt(e.start)}</td>
+        <td>{fmt(e.end)}</td><td>{fmt(e.duration)}</td><td>{fmt(e.peak)}</td></tr>)}</tbody>
+    </table></div>
+    {(summary.events?.length??0)>limit&&<button type="button" onClick={()=>more(limit+50)}>再显示 50 条</button>}
+  </section>
+}
+<<<
+
+A. src/components/focDyno/FocDynoLabApp.tsx
+在 <Tab2RuntimeEst 的 props 新增
+  report={hasDynoData ? calibReport : null}
+  stale={calibStale}
+  reportKey={calibInputFingerprint}
+
+B. src/components/focDyno/Tab2RuntimeEst.tsx
+顶部增加
+  import { BenchReview, BenchTimeline } from './BenchReview'
+  import { badSample } from '../../modules/focDyno/benchEvents'
+  import { usable } from '../../modules/focDyno/benchSolve'
+  import type { CalibrationReport } from '../../modules/focDyno/dynoCalibrator'
+Tab2Props 中追加字段并在组件参数列表解构 report, stale, reportKey
+  report: CalibrationReport | null
+  stale: boolean
+  reportKey: string
+
+反推分支 renderAlertsBar 所在 JSX 表达式结束后，放在同一个 fragment 内，不能嵌在 p 中：
+  <BenchReview key={reportKey} report={report} stale={stale} p={solverParams}
+    r={singleRes} v={vMeas} n={nRpm} i={iBus}/>
+批量分支在 logProcessed.length === 0 的图表条件表达式之前插入
+  {logProcessed.length>0 && <BenchTimeline rows={logProcessed}/>}
+按 04 修改统计循环和低频提示。删除原“运行边界正常”绿字或改为“未触发当前模型阈值，仍需核实实测范围”。原“显示绝对值最小的解”改为“当前仅预览候选解，需确认”。
+
+C. 下游状态。原 singleRes useMemo 后增加
+  const canUsePoint = !!singleRes && usable(singleRes) && !stale && report?.status!=='failed'
+原“送入 Tab 3” disabled={!singleRes} 改为 disabled={!canUsePoint}。替换 onSolvedModDepthChange 对应的整段 useEffect：
+  useEffect(()=>{
+    if(!onSolvedModDepthChange) return
+    if(subMode!=='reverse'||!canUsePoint||!singleRes||!(singleRes.mCmd>0)){
+      onSolvedModDepthChange(null)
+      return
+    }
+    onSolvedModDepthChange({modDepthM:singleRes.mCmd,modulation:'SVPWM',
+      label:'Tab 2 稳态 '+Math.round(singleRes.nRpm)+' RPM'})
+  },[onSolvedModDepthChange,subMode,canUsePoint,singleRes])
+此处只传原反推卡工况。新 MAP 和机械正推面板只读，按钮文案注明“发送上方反推点”。手动参数无报告时保留原有手动评估能力。原 Tab 3 内部确认逻辑保留。
