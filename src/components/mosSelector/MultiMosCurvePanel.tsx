@@ -417,7 +417,7 @@ export function MultiMosCurvePanel({
           id="btn_export_multi_excel"
           type="button"
           onClick={onExportMultiPiExcel}
-          title="导出 25°C 与 125°C 多管电流-功耗对比工作簿 (.xlsx，含 4 张表)"
+          title="导出 25°C 与 125°C 多管电流-功耗对比工作簿 (.xlsx，含 4 张数据表及 PWM / 100% 直通 Max·Typ·Min 共 12 张独立曲线图)"
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-emerald-700 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
         >
           <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />

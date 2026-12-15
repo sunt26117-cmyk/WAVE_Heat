@@ -49,36 +49,54 @@ export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, opti
   if (!r || result.error) throw new Error(result.error || '缺少器件参数。');
   const { p, st } = result;
   const { gd, chargeNc: q } = r;
-  if (gd.vgsTooLow || (gd.zeroDriveCurrent && r.hasPwmEdges)) throw new Error('无法越过米勒平台或驱动电流为零，无法计算有效波形。');
-  if (r.pwmTimingStatus === 'FAIL') throw new Error(r.pwmTimingMessage);
   const bridge = local.topology === 'HALF_BRIDGE_SYNC';
   const dc = local.topology === 'STATIC_SWITCH';
-  const duty = (r.hasPwmEdges ? r.dutyUsedPct : r.dutyEffPct) / 100;
-  if (!r.hasPwmEdges && duty > 0 && duty < 1) throw new Error('零频率下无法合成部分占空比，请设置 PWM 频率。');
+  const anyBridgeEdges = bridge
+    ? Boolean(r.hsHasPwmEdges || r.lsHasPwmEdges)
+    : r.hasPwmEdges;
+  if (gd.vgsTooLow || (gd.zeroDriveCurrent && anyBridgeEdges)) {
+    throw new Error('无法越过米勒平台或驱动电流为零，无法计算有效波形。');
+  }
+  if (r.pwmTimingStatus === 'FAIL') throw new Error(r.pwmTimingMessage);
+  const duty = bridge && local.fswKhz > 0
+    ? r.dutyUsedPct / 100
+    : (r.hasPwmEdges ? r.dutyUsedPct : r.dutyEffPct) / 100;
+  if (local.fswKhz <= 0 && duty > 0 && duty < 1) {
+    throw new Error('零频率下无法合成部分占空比，请设置 PWM 频率。');
+  }
+  const activeRef = r.hasPwmEdges
+    ? r
+    : low?.hasPwmEdges
+      ? low
+      : bridge && r.lsHasPwmEdges
+        ? evaluateDevice(device, { ...local, bridgeSide: 'LOW_SIDE' })[channel]
+        : undefined;
+  const gateRef = activeRef ?? r;
+  const qGate = gateRef.chargeNc;
   const warnings: string[] = [];
-  if (r.hasPwmEdges && !q.over) warnings.push('剩余过驱电荷为零，米勒平台以上的栅压变化无法分辨。');
+  if (anyBridgeEdges && !qGate.over) warnings.push('剩余过驱电荷为零，米勒平台以上的栅压变化无法分辨。');
   if (r.pwmTimingStatus === 'WARN') warnings.push(r.pwmTimingMessage);
   if (r.missingAppliedParams.length) warnings.push(r.missingAppliedParams.join('、') + ' 缺失，WCCA 功耗可能低估。');
-  if (st?.applicable && r.hasPwmEdges && st.overall !== 'PASS') {
+  if (st?.applicable && anyBridgeEdges && st.overall !== 'PASS') {
     warnings.push(`跨通道最坏情况校核 · 时序 ${st.timingStatus}（裕量 ${st.tMarginNs.toFixed(1)} ns）· 米勒 ${st.millerStatus}。波形未模拟误导通电流。`);
   }
   const input: WaveInput = {
     topology: bridge ? 'bridge' : dc ? 'static' : local.singleSwitchLoadType === 'RESISTIVE' ? 'resistive' : 'inductive',
     frequencyHz: dc ? 0 : local.fswKhz * 1000, busV: r.vbus, currentA: r.iPerMosLoad,
     rl: r.rl, rlShare: r.rlShare,
-    duty, deadNs: bridge ? r.tdeadUsedNs : 0, ron: r.rdsOhm, diodeV: r.vsdTj,
+    duty, deadNs: bridge ? (r.requestedDeadNs ?? r.tdeadUsedNs) : 0, ron: r.rdsOhm, diodeV: r.vsdTj,
     gate: {
       drive: gd.vgsEff, threshold: gd.vthEff, plateau: gd.vplEff,
       rOn: gd.rTotOn, rOff: gd.rTotOff,
       sourceLimit: local.driveMode === 'CC' ? gd.iOnEff : undefined,
       sinkLimit: gd.sinkLimitA,
-      qOnOver: q.onOver, qOffCurrent: q.offCurrent,
-      qPre: q.pre, qCurrent: q.current, qMiller: q.miller, qOver: q.over,
+      qOnOver: qGate.onOver, qOffCurrent: qGate.offCurrent,
+      qPre: qGate.pre, qCurrent: qGate.current, qMiller: qGate.miller, qOver: qGate.over,
       delayOnFloor: p.tdOn[channel] ?? 0, delayOffFloor: p.tdOff[channel] ?? 0,
     },
-    reference: model === 'L1' ? {
-      delayOn: r.tDelayOnNs, riseI: r.tRiNs, fallV: r.tFvNs,
-      delayOff: r.tDelayOffNs, riseV: r.tRvNs, fallI: r.tFiNs,
+    reference: model === 'L1' && activeRef?.hasPwmEdges ? {
+      delayOn: activeRef.tDelayOnNs, riseI: activeRef.tRiNs, fallV: activeRef.tFvNs,
+      delayOff: activeRef.tDelayOffNs, riseV: activeRef.tRvNs, fallI: activeRef.tFiNs,
     } : undefined,
   };
   if (options.recovery && q.recovery > 0) {
@@ -86,7 +104,7 @@ export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, opti
     if (durationNs && durationNs > 0) input.recovery = { chargeNc: q.recovery, durationNs };
     else warnings.push('没有有效的 trr，未合成反向恢复尖峰。');
   }
-  if (r.rl && r.hasPwmEdges) {
+  if (r.rl && anyBridgeEdges) {
     warnings.push('RL 采用理想 PWM 窗口。波形沿内电流连续变化，WCCA 按谷值和峰值估算，纹波大或边沿慢时积分可能偏离。');
   }
   return { input, highReference: r, reference: low ?? r, warnings };

@@ -317,9 +317,20 @@ export interface ChannelResult {
   pwmTimingStatus: VerdictStatus;
   pwmTimingMessage: string;
   /** 死区吞脉冲状态 */
-  pulseSwallowed: 'NONE' | 'HS' | 'LS';
+  pulseSwallowed: 'NONE' | 'HS' | 'LS' | 'BOTH';
   /** 当前通道是否存在有效 PWM 开关沿 */
   hasPwmEdges: boolean;
+  /** 半桥死区限幅与双侧有效时序明细（仅 HALF_BRIDGE_SYNC 有效） */
+  requestedDeadNs?: number;
+  effectiveDeadNs?: number;
+  maxDeadNs?: number;
+  deadClamped?: boolean;
+  hsDutyEffPct?: number;
+  lsDutyEffPct?: number;
+  hsOnNs?: number;
+  lsOnNs?: number;
+  hsHasPwmEdges?: boolean;
+  lsHasPwmEdges?: boolean;
   /** 当 Max 占空比容差区间包含不可行窄脉冲时，另列可行工况（静态端点与临界可行 PWM）中的最大功耗 */
   feasibleMaxPowerW: number | null;
   feasibleMaxDutyPct: number | null;

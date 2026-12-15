@@ -1,3 +1,5 @@
+import { resolveHalfBridgeTiming } from './halfBridgeTiming';
+
 /** Passive series RL, zero back EMF. All currents here refer to the whole load. */
 export interface RlInput {
   resistanceOhm: number;
@@ -44,15 +46,18 @@ export function usesRl(cfg: { topology: string; singleSwitchLoadType: string }) 
 export function solveRl(x: RlInput): RlCycle {
   const { resistanceOhm: r, inductanceH: l, frequencyHz: hz, switchOhm, diodeV, busV } = x;
   const periodS = 1/hz;
-  const dead = x.bridge ? x.deadNs * 1e-9 : 0;
-  if (![r,l,hz,switchOhm,diodeV,busV,dead,x.duty,periodS].every(Number.isFinite) ||
+  const requestedDeadS = x.bridge ? x.deadNs * 1e-9 : 0;
+  if (![r,l,hz,switchOhm,diodeV,busV,requestedDeadS,x.duty,periodS].every(Number.isFinite) ||
       r<=0 || l<=0 || hz<=0 || switchOhm<0 || diodeV<0 || busV<=0 ||
-      dead<0 || x.duty<0 || x.duty>1 || 2*dead>=periodS) {
+      requestedDeadS<0 || x.duty<0 || x.duty>1) {
     throw new Error('RL 工况无效，请检查 R、L、频率和死区。');
   }
-  const split = x.duty*periodS;
-  const high = split <= dead ? 0 : periodS-split <= dead ? periodS : split-dead;
-  const low = x.bridge ? high === 0 ? periodS : high === periodS ? 0 : periodS-split-dead : 0;
+  const bt = x.bridge
+    ? resolveHalfBridgeTiming(periodS * 1e9, x.duty, x.deadNs)
+    : undefined;
+  const dead = bt ? bt.effectiveDeadNs * 1e-9 : 0;
+  const high = bt ? bt.hsOnNs * 1e-9 : x.duty * periodS;
+  const low = bt ? bt.lsOnNs * 1e-9 : 0;
   const dcA = busV/(r+switchOhm);
   const segments: Segment[] = [];
   let offset = 0;
@@ -63,13 +68,22 @@ export function solveRl(x: RlInput): RlCycle {
     segments.push({ phase, startS:offset, durationS, activeS:durationS, startA:0, targetA, tau:l/ohm });
     offset += durationS;
   }
-  const switching = high>0 && high<periodS;
-  if (switching && x.bridge) add('diode',dead);
-  add('high',high);
-  if (x.bridge) {
-    if (switching) add('diode',dead);
-    add('low',low);
-  } else add('diode',periodS-high);
+  if (x.bridge && bt) {
+    if (bt.isStaticEndpoint) {
+      add('high', high);
+      add('low', low);
+    } else if (bt.bothSwallowed) {
+      add('diode', periodS);
+    } else {
+      add('diode', dead);
+      add('high', high);
+      add('diode', dead);
+      add('low', low);
+    }
+  } else {
+    add('high', high);
+    add('diode', periodS - high);
+  }
 
   // Begin at the high-side rising edge. Before diode clamping the period map
   // is iNext = a*i + b. A negative fixed point means current has reached zero.

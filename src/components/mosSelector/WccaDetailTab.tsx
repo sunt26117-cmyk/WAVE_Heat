@@ -457,6 +457,85 @@ export function WccaDetailTab({
                     </div>
                   )}
                 </div>
+                {/* 半桥双边有效时序与死区限幅说明 */}
+                {cfg.topology === 'HALF_BRIDGE_SYNC' && res.max.effectiveDeadNs !== undefined && (
+                  <div className="rounded-md border border-line bg-well/60 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-fg">
+                        半桥对称死区与上下管有效导通时序（Typ / Max 通道）
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-fg-muted">
+                        D_hs + D_ls + D_dead ={' '}
+                        {fmtNum(
+                          (res.typ.hsDutyEffPct ?? 0) +
+                            (res.typ.lsDutyEffPct ?? 0) +
+                            res.typ.deadDutyPct,
+                          1,
+                        )}
+                        %
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 text-[11.5px] font-mono tabular-nums">
+                      <div className="rounded-sm border border-line bg-elevated/80 px-2.5 py-2">
+                        <div className="font-sans text-[11px] text-fg-muted">设定死区 / 上限 / 实际</div>
+                        <div className="mt-0.5 text-fg font-semibold">
+                          {fmtNum((res.typ.requestedDeadNs ?? res.typ.tdeadUsedNs) / 1000, 2)} /{' '}
+                          {fmtNum((res.typ.maxDeadNs ?? 0) / 1000, 2)} /{' '}
+                          <span className={res.typ.deadClamped ? 'text-amber-700 dark:text-amber-300' : 'text-fg'}>
+                            {fmtNum((res.typ.effectiveDeadNs ?? res.typ.tdeadUsedNs) / 1000, 2)} µs
+                          </span>
+                        </div>
+                        <div className="font-sans text-[10.5px] text-fg-muted mt-0.5">
+                          Max 通道实际 {fmtNum((res.max.effectiveDeadNs ?? res.max.tdeadUsedNs) / 1000, 2)} µs
+                          {res.max.deadClamped ? '（已限幅）' : ''}
+                        </div>
+                      </div>
+
+                      <div className="rounded-sm border border-line bg-elevated/80 px-2.5 py-2">
+                        <div className="font-sans text-[11px] text-fg-muted">高边有效导通 (Typ / Max)</div>
+                        <div className="mt-0.5 text-fg font-semibold">
+                          {fmtNum(res.typ.hsDutyEffPct ?? 0, 1)}% / {fmtNum(res.max.hsDutyEffPct ?? 0, 1)}%
+                        </div>
+                        <div className="font-sans text-[10.5px] text-fg-muted mt-0.5">
+                          {fmtNum((res.typ.hsOnNs ?? 0) / 1000, 2)} µs ·{' '}
+                          {res.typ.hsHasPwmEdges ? 'PWM 开关' : res.typ.hsDutyEffPct === 100 ? '常通' : '无开关沿'}
+                        </div>
+                      </div>
+
+                      <div className="rounded-sm border border-line bg-elevated/80 px-2.5 py-2">
+                        <div className="font-sans text-[11px] text-fg-muted">低边有效导通 (Typ / Max)</div>
+                        <div className="mt-0.5 text-fg font-semibold">
+                          {fmtNum(res.typ.lsDutyEffPct ?? 0, 1)}% / {fmtNum(res.max.lsDutyEffPct ?? 0, 1)}%
+                        </div>
+                        <div className="font-sans text-[10.5px] text-fg-muted mt-0.5">
+                          {fmtNum((res.typ.lsOnNs ?? 0) / 1000, 2)} µs ·{' '}
+                          {res.typ.lsHasPwmEdges ? 'PWM 开关' : res.typ.lsDutyEffPct === 100 ? '常通' : '无开关沿'}
+                        </div>
+                      </div>
+
+                      <div className="rounded-sm border border-line bg-elevated/80 px-2.5 py-2">
+                        <div className="font-sans text-[11px] text-fg-muted">双管关闭死区占比 (Typ / Max)</div>
+                        <div className="mt-0.5 text-fg font-semibold">
+                          {fmtNum(res.typ.deadDutyPct, 1)}% / {fmtNum(res.max.deadDutyPct, 1)}%
+                        </div>
+                        <div className="font-sans text-[10.5px] text-fg-muted mt-0.5">
+                          单侧吞脉冲时对侧保持 PWM，低边体二极管续流
+                        </div>
+                      </div>
+                    </div>
+
+                    {(res.typ.deadClamped || res.max.deadClamped) && (
+                      <div className="rounded-sm border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-2.5 py-1.5 text-[11.5px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                        <span className="font-semibold">死区已自动限幅：</span>
+                        设定死区（Typ {fmtNum((res.typ.requestedDeadNs ?? 0) / 1000, 2)} µs / Max{' '}
+                        {fmtNum((res.max.requestedDeadNs ?? 0) / 1000, 2)} µs）超出当前占空比下最大允许单边死区
+                        min(D, 1−D)·T（Typ {fmtNum((res.typ.maxDeadNs ?? 0) / 1000, 2)} µs / Max{' '}
+                        {fmtNum((res.max.maxDeadNs ?? 0) / 1000, 2)} µs），已按限幅后死区计算（保留原始输入值）。
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </section>

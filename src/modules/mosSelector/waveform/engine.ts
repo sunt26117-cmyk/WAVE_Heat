@@ -1,4 +1,5 @@
 import { rlCurrent, type RlCycle } from '../physics/steadyRl';
+import { describeHalfBridgeTiming, resolveHalfBridgeTiming } from '../physics/halfBridgeTiming';
 import { gateProfile, type EdgeTimes, type GateInput } from './gate';
 
 export interface WaveInput {
@@ -107,11 +108,19 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   const switching = topology !== 'static' && duty > 0 && duty < 1;
   if (switching && !frequencyHz) throw new Error('开关工况需要正的 PWM 频率。');
   const period = frequencyHz ? 1e9 / frequencyHz : 1e6;
-  const dead = bridge && switching ? input.deadNs : 0;
+  const bt = bridge ? resolveHalfBridgeTiming(period, duty, input.deadNs) : undefined;
+  const dead = bt?.effectiveDeadNs ?? 0;
   const split = duty * period;
-  const profile = switching ? gateProfile(gate, resistive, input.reference) : null;
+  const hsActive = bt ? bt.hsHasPwmEdges : switching;
+  const lsActive = bt ? bt.lsHasPwmEdges : false;
+  const anyActive = hsActive || lsActive;
+  const profile = anyActive ? gateProfile(gate, resistive, input.reference) : null;
   const markers: Marker[] = [];
   const warnings: string[] = [];
+  if (bt) {
+    const message = describeHalfBridgeTiming(bt);
+    if (message) warnings.push(message);
+  }
   const knots = Array.from({length: 129}, (_, i) => period * i / 128);
   // Bound discontinuities on both sides. Exact segment boundaries can round to
   // either side when subtracting the command time from a large timestamp.
@@ -141,21 +150,41 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
       }
     }
   }
-  const recovery = switching && !resistive ? input.recovery : undefined;
+  const recovery = hsActive && !resistive && (!input.rl || input.rl.valleyA > 0) ? input.recovery : undefined;
   let recoveryStart = 0;
   if (profile) {
     const { times: e, on, off } = profile;
-    const window = bridge ? Math.min(split, period - split) - dead : split;
-    const offWindow = bridge ? dead + e.delayOn : period - split;
+    const activeWindows: number[] = [];
+    if (bt) {
+      if (hsActive) activeWindows.push(bt.hsOnNs);
+      if (lsActive) activeWindows.push(bt.lsOnNs);
+    } else {
+      activeWindows.push(split);
+    }
+    const window = Math.min(...activeWindows);
+    const offWindow = bt
+      ? hsActive && lsActive
+        ? Math.min(dead + e.delayOn, period - Math.max(...activeWindows))
+        : period - Math.max(...activeWindows)
+      : period - split;
     if (window <= 0 || on > window + 1e-5 || off > offWindow + 1e-5) {
       throw new Error(`时序不可行：开通需 ${on.toFixed(1)} ns，可用 ${window.toFixed(1)} ns；关断需 ${off.toFixed(1)} ns，可用 ${offWindow.toFixed(1)} ns。`);
     }
-    if (on + profile.top > window || off + profile.tail > (bridge ? window + 2 * dead : offWindow)) {
+    const tailBudget = bt
+      ? hsActive && lsActive
+        ? window + 2 * dead
+        : offWindow
+      : offWindow;
+    if (on + profile.top > window || off + profile.tail > tailBudget) {
       warnings.push('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
     }
-    span(0, dead, '死区', 'dead');
-    span(split, dead, '死区', 'dead');
+    if (dead > 0) {
+      span(0, dead, '死区', 'dead');
+      span(split, dead, '死区', 'dead');
+    }
     for (const low of bridge ? [false, true] : [false]) {
+      if (low && !lsActive) continue;
+      if (!low && !hsActive) continue;
       const rise = low ? split + dead : dead;
       const fall = low ? 0 : split;
       for (const offset of profile.onKnots) boundary(rise+offset);
@@ -196,13 +225,23 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   // Signed currents are drain-to-source. Positive load current exits the midpoint.
   for (let j = 0; j < ns.length; j++) {
     const t = ns[j % samplesPerPeriod];
-    const high = profile ? t >= dead && t < split : duty === 1;
-    const low = bridge && (profile ? t >= split + dead : !high);
+    const high = bt
+      ? bt.isStaticEndpoint
+        ? duty === 1
+        : hsActive && t >= dead && t < split
+      : profile
+        ? t >= dead && t < split
+        : duty === 1;
+    const low = bt
+      ? bt.isStaticEndpoint
+        ? duty === 0
+        : lsActive && t >= split + dead && t < period
+      : false;
     const hsAge = high ? t - dead : (t < split ? period : 0) + t - split;
     const lsAge = low ? t - split - dead : t;
-    const hs = profile?.sample(high, hsAge) ?? { v: high ? gate.drive : 0, i: 0 };
-    const ls = bridge && profile ? profile.sample(low, lsAge) : { v: low ? gate.drive : 0, i: 0 };
-    const {iFraction,vFraction} = switchingFractions(profile, high, hsAge, resistive);
+    const hs = profile && hsActive ? profile.sample(high, hsAge) : { v: high ? gate.drive : 0, i: 0 };
+    const ls = profile && lsActive ? profile.sample(low, lsAge) : { v: low ? gate.drive : 0, i: 0 };
+    const { iFraction, vFraction } = switchingFractions(hsActive ? profile : null, high, hsAge, resistive);
     const irr = recovery ? 2 * recovery.chargeNc / recovery.durationNs *
       Math.max(0, 1 - Math.abs(2 * (t - recoveryStart) / recovery.durationNs - 1)) : 0;
     const windingA = input.rl ? rlCurrent(input.rl,t*1e-9) : currentA;
@@ -211,7 +250,9 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
     const id = branchA * iFraction + irr;
     const idLow = id - load;
     // Approximate diode/channel current sharing from the opposite gate voltage.
-    const share = !profile ? Number(low) : Math.min(1, Math.max(0, (ls.v - gate.threshold) / (gate.plateau - gate.threshold)));
+    const share = !lsActive || !profile
+      ? Number(low)
+      : Math.min(1, Math.max(0, (ls.v - gate.threshold) / Math.max(1e-9, gate.plateau - gate.threshold)));
     const clamp = bridge && idLow < 0 ? (1 - share) * diodeV + share * Math.min(diodeV, -idLow * ron) : 0;
     const freewheelV = input.rl && !bridge && branchA>0 ? diodeV : clamp;
     const vds = (busV + freewheelV) * vFraction + (1 - vFraction) * branchA * ron;

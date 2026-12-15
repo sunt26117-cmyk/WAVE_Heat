@@ -1,4 +1,6 @@
 import test from 'node:test';
+import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 import { createEmptyGlobalChannelMap } from '../thermalChannelMatcher';
 import { computeUnifiedThermalSnapshot } from '../unifiedThermalSnapshot';
 import assert from 'node:assert/strict';
@@ -318,18 +320,96 @@ test('runDualTempSweepForDevices computes 25C and 125C P-I series with 125C loss
   }
 });
 
-test('buildMultiMosSweepSheets builds 4 valid XLSX sheets for 25C & 125C multi-MOS P-I comparison', () => {
+test('buildMultiMosSweepSheets builds 6 valid XLSX sheets with 12 standalone PWM & 100% bypass P-I charts (Max/Typ/Min × 25C/125C)', async () => {
   const dual = runDualTempSweepForDevices(DEFAULT_DEVICES, [0, 1], DEFAULT_CONFIG, 10, 40, 10);
   const sheets = buildMultiMosSweepSheets('12V_测试工程', DEFAULT_DEVICES, DEFAULT_CONFIG, dual);
-  assert.equal(sheets.length, 4);
+  assert.equal(sheets.length, 6);
+  assert.equal(sheets[4].charts?.length, 6);
+  assert.equal(sheets[5].charts?.length, 6);
+
+  // Verify each 25°C / 125°C chart pair shares the exact same Y-axis max
+  for (const chartSheet of [sheets[4], sheets[5]]) {
+    for (let pair = 0; pair < 3; pair++) {
+      assert.equal(
+        chartSheet.charts![pair * 2].maxY,
+        chartSheet.charts![pair * 2 + 1].maxY,
+        '25C and 125C pair must share Y-axis scale',
+      );
+    }
+  }
+
   const bytes = buildXlsxBytes(sheets);
   assert.equal(bytes[0], 0x50);
   assert.equal(bytes[1], 0x4b);
-  const text = new TextDecoder().decode(bytes);
-  assert.ok(text.includes('1_25C与125C多管汇总'));
-  assert.ok(text.includes('2_25C多管PI曲线_三值'));
-  assert.ok(text.includes('3_125C多管PI曲线_三值'));
-  assert.ok(text.includes('4_25C与125C直通PI曲线'));
+
+  // 1) Parse generated ZIP via JSZip and verify all OOXML drawing/chart parts & formulas
+  const zip = await JSZip.loadAsync(bytes);
+  const expectedFiles = [
+    '[Content_Types].xml',
+    'xl/workbook.xml',
+    'xl/worksheets/sheet1.xml',
+    'xl/worksheets/sheet2.xml',
+    'xl/worksheets/sheet3.xml',
+    'xl/worksheets/sheet4.xml',
+    'xl/worksheets/sheet5.xml',
+    'xl/worksheets/sheet6.xml',
+    'xl/worksheets/_rels/sheet5.xml.rels',
+    'xl/worksheets/_rels/sheet6.xml.rels',
+    'xl/drawings/drawing1.xml',
+    'xl/drawings/drawing2.xml',
+    'xl/drawings/_rels/drawing1.xml.rels',
+    'xl/drawings/_rels/drawing2.xml.rels',
+    ...Array.from({ length: 12 }, (_, idx) => `xl/charts/chart${idx + 1}.xml`),
+  ];
+  for (const f of expectedFiles) {
+    assert.ok(zip.file(f), `Expected OOXML part ${f} inside exported XLSX`);
+  }
+
+  const contentTypes = await zip.file('[Content_Types].xml')!.async('string');
+  assert.ok(contentTypes.includes('/xl/drawings/drawing1.xml'));
+  assert.ok(contentTypes.includes('/xl/drawings/drawing2.xml'));
+  assert.ok(contentTypes.includes('/xl/charts/chart12.xml'));
+
+  // Verify every one of the 12 charts has the expected title and cell-range formula
+  const expectedChartChecks: { file: string; titleSub: string; formulaSub: string }[] = [
+    { file: 'xl/charts/chart1.xml', titleSub: 'Tj = 25°C · PWM 稳态 · Max', formulaSub: "'2_25C多管PI曲线_三值'!$D$2:$D$5" },
+    { file: 'xl/charts/chart2.xml', titleSub: 'Tj = 125°C · PWM 稳态 · Max', formulaSub: "'3_125C多管PI曲线_三值'!$D$2:$D$5" },
+    { file: 'xl/charts/chart3.xml', titleSub: 'Tj = 25°C · PWM 稳态 · Typ', formulaSub: "'2_25C多管PI曲线_三值'!$C$2:$C$5" },
+    { file: 'xl/charts/chart4.xml', titleSub: 'Tj = 125°C · PWM 稳态 · Typ', formulaSub: "'3_125C多管PI曲线_三值'!$C$2:$C$5" },
+    { file: 'xl/charts/chart5.xml', titleSub: 'Tj = 25°C · PWM 稳态 · Min', formulaSub: "'2_25C多管PI曲线_三值'!$B$2:$B$5" },
+    { file: 'xl/charts/chart6.xml', titleSub: 'Tj = 125°C · PWM 稳态 · Min', formulaSub: "'3_125C多管PI曲线_三值'!$B$2:$B$5" },
+    { file: 'xl/charts/chart7.xml', titleSub: 'Tj = 25°C · 100% 直通 · Max', formulaSub: "'4_25C与125C直通PI曲线'!$D$2:$D$5" },
+    { file: 'xl/charts/chart8.xml', titleSub: 'Tj = 125°C · 100% 直通 · Max', formulaSub: "'4_25C与125C直通PI曲线'!$J$2:$J$5" },
+    { file: 'xl/charts/chart9.xml', titleSub: 'Tj = 25°C · 100% 直通 · Typ', formulaSub: "'4_25C与125C直通PI曲线'!$C$2:$C$5" },
+    { file: 'xl/charts/chart10.xml', titleSub: 'Tj = 125°C · 100% 直通 · Typ', formulaSub: "'4_25C与125C直通PI曲线'!$I$2:$I$5" },
+    { file: 'xl/charts/chart11.xml', titleSub: 'Tj = 25°C · 100% 直通 · Min', formulaSub: "'4_25C与125C直通PI曲线'!$B$2:$B$5" },
+    { file: 'xl/charts/chart12.xml', titleSub: 'Tj = 125°C · 100% 直通 · Min', formulaSub: "'4_25C与125C直通PI曲线'!$H$2:$H$5" },
+  ];
+  for (const chk of expectedChartChecks) {
+    const xml = await zip.file(chk.file)!.async('string');
+    assert.ok(xml.includes('<c:scatterChart>'), `${chk.file} must contain scatterChart`);
+    assert.ok(xml.includes(chk.titleSub), `${chk.file} missing title "${chk.titleSub}"`);
+    assert.ok(xml.includes(chk.formulaSub), `${chk.file} missing formula "${chk.formulaSub}"`);
+    assert.ok(xml.includes(DEFAULT_DEVICES[0].meta.part_number), `${chk.file} missing device 0 series`);
+    assert.ok(xml.includes(DEFAULT_DEVICES[1].meta.part_number), `${chk.file} missing device 1 series`);
+  }
+
+  // 2) Read back workbook via SheetJS to ensure full spreadsheet compatibility & complete bypass Min/Typ/Max columns
+  const wb = XLSX.read(bytes, { type: 'array' });
+  assert.deepEqual(wb.SheetNames, [
+    '1_25C与125C多管汇总',
+    '2_25C多管PI曲线_三值',
+    '3_125C多管PI曲线_三值',
+    '4_25C与125C直通PI曲线',
+    '5_PWM电流功率图_25C_125C',
+    '6_直通电流功率图_25C_125C',
+  ]);
+  const s4Rows = XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets['4_25C与125C直通PI曲线'], { header: 1 });
+  const s4Header = s4Rows[0] as string[];
+  assert.equal(s4Header.length, 1 + 2 * 3 * 2); // I + 2 devices × 3 channels × 2 temps = 13 cols
+  assert.ok(s4Header.some((h) => h.includes('25C_直通_Min(W)')));
+  assert.ok(s4Header.some((h) => h.includes('125C_直通_Min(W)')));
+  assert.ok(s4Header.some((h) => h.includes('125C_直通_Max(W)')));
 });
 
 test('buildWavePacket and convertWavePacketToScopeTab synthesize L1/L2, RL, Static, and Min/Typ/Max overlay scope tabs', () => {
@@ -647,21 +727,22 @@ test('Fix #4: HALF_BRIDGE_SYNC unifies commanded duty + dead-time so D_hs + D_ls
     Math.abs(rHs95.typ.dutyEffPct + rLs95.typ.dutyEffPct + rHs95.typ.deadDutyPct - 100) < 1e-6,
   );
 
-  // At D=99% with t_dead=500 ns (dDead1=1%), LS pulse (1-0.99=1% <= 1%) is swallowed!
-  // -> 0 switching edges, D_dead = 0%, HS conducts 100%, LS conducts 0%
+  // At D=99% with t_dead=500 ns (T=50us, Td_max=500ns): LS pulse is swallowed (0%),
+  // while HS stays in single-side PWM (HS=98%, LS=0%, DEAD=2%) and LS body diode freewheels!
   const cfgHs99 = { ...cfgHs95, dutyPct: makeManualParam(99, 99, 99) };
   const cfgLs99 = { ...cfgLs95, dutyPct: makeManualParam(99, 99, 99) };
   const rHs99 = evaluateDevice(mos, cfgHs99);
   const rLs99 = evaluateDevice(mos, cfgLs99);
   assert.ok(rHs99.typ && rLs99.typ);
   assert.equal(rHs99.typ.pulseSwallowed, 'LS');
-  assert.equal(rHs99.typ.hasPwmEdges, false);
-  assert.equal(rHs99.typ.dutyEffPct, 100);
-  assert.equal(rHs99.typ.deadDutyPct, 0);
-  assert.equal(rHs99.typ.parts.pSw, 0);
+  assert.equal(rHs99.typ.hasPwmEdges, true);
+  assert.equal(rLs99.typ.hasPwmEdges, false);
+  assert.ok(Math.abs(rHs99.typ.dutyEffPct - 98) < 1e-6);
+  assert.ok(Math.abs(rHs99.typ.deadDutyPct - 2) < 1e-6);
+  assert.ok(rHs99.typ.parts.pSw > 0);
   assert.equal(rLs99.typ.dutyEffPct, 0);
-  assert.equal(rLs99.typ.parts.pDead, 0);
-  assert.equal(rHs99.typ.dutyEffPct + rLs99.typ.dutyEffPct + rHs99.typ.deadDutyPct, 100);
+  assert.ok(rLs99.typ.parts.pDead > 0);
+  assert.ok(Math.abs(rHs99.typ.dutyEffPct + rLs99.typ.dutyEffPct + rHs99.typ.deadDutyPct - 100) < 1e-6);
 });
 
 test('Fix #5 & P_sw split: SVPWM 36-point nonlinear integral matches 360-point reference (<0.1%) and splits P_sw,V + P_sw,I', () => {
@@ -1114,3 +1195,202 @@ test('HALF_BRIDGE_SYNC LOW_SIDE RL load aligns WCCA P_dead/P_cond with gate-ramp
     }
   }
 });
+
+test('HALF_BRIDGE_SYNC dead-time clamping & single-side PWM (12V, 16kHz, D=80%, 20A, CC 30mA, t_dead=16us)', () => {
+  // Representative 40V 6mOhm automotive MOSFET (BUK7Q6R0 class)
+  const dev = structuredClone(DEFAULT_DEVICES[2]);
+  dev.meta.part_number = 'TEST_HB_6M0_40V';
+  dev.static_params.rds_on_table = [
+    { vgs_V: 10, id_test_A: 25, tj_test_C: 25, min_mOhm: 4.8, typ_mOhm: 5.5, max_mOhm: 6.0 },
+  ];
+
+  const baseCfg = {
+    ...DEFAULT_CONFIG,
+    topology: 'HALF_BRIDGE_SYNC' as const,
+    singleSwitchLoadType: 'INDUCTIVE' as const,
+    vbus: makeManualParam(12, 12, 12),
+    iload: makeManualParam(20, 20, 20),
+    fswKhz: 16,
+    dutyPct: makeManualParam(80, 80, 80),
+    tdeadNs: makeManualParam(16_000, 16_000, 16_000),
+    driveMode: 'CC' as const,
+    vgs: makeManualParam(10, 10, 10),
+    iSourceMa: makeManualParam(30, 30, 30),
+    iSinkMa: makeManualParam(30, 30, 30),
+    rgExtCC: makeManualParam(10, 10, 10),
+    rPdCC: makeManualParam(2, 2, 2),
+    tj: makeManualParam(25, 25, 25),
+    parallelCount: 1,
+  };
+
+  // Test A: High-side analysis keeps single-side PWM active with clamped 12.5us dead-time
+  const hsRes = evaluateDevice(dev, { ...baseCfg, bridgeSide: 'HIGH_SIDE' });
+  assert.equal(hsRes.error, null);
+  assert.ok(hsRes.typ && hsRes.max);
+  for (const ch of [hsRes.typ, hsRes.max]) {
+    assert.equal(ch.dutyUsedPct, 80);
+    assert.ok(Math.abs(ch.dutyEffPct - 60) < 1e-6, `Expected HS dutyEffPct=60, got ${ch.dutyEffPct}`);
+    assert.ok(Math.abs(ch.deadDutyPct - 40) < 1e-6, `Expected deadDutyPct=40, got ${ch.deadDutyPct}`);
+    assert.equal(ch.requestedDeadNs, 16_000);
+    assert.equal(ch.effectiveDeadNs, 12_500);
+    assert.equal(ch.maxDeadNs, 12_500);
+    assert.equal(ch.deadClamped, true);
+    assert.equal(ch.pulseSwallowed, 'LS');
+    assert.equal(ch.hasPwmEdges, true);
+    assert.equal(ch.hsHasPwmEdges, true);
+    assert.equal(ch.lsHasPwmEdges, false);
+    assert.equal(ch.pwmTimingStatus, 'WARN');
+    assert.ok(ch.parts.pCond > 0);
+    assert.ok(ch.parts.pSw > 0);
+    assert.ok(ch.parts.pGateMos > 0);
+    assert.ok(Number.isFinite(ch.pPwmTotal) && ch.pPwmTotal > ch.parts.pCond);
+  }
+
+  // Test B: Low-side analysis has 0 channel conduction & 0 gate edges, but active body-diode freewheeling P_dead > 0
+  const lsRes = evaluateDevice(dev, { ...baseCfg, bridgeSide: 'LOW_SIDE' });
+  assert.equal(lsRes.error, null);
+  assert.ok(lsRes.typ && lsRes.max);
+  for (const ch of [lsRes.typ, lsRes.max]) {
+    assert.equal(ch.dutyUsedPct, 80);
+    assert.equal(ch.dutyEffPct, 0);
+    assert.ok(Math.abs(ch.deadDutyPct - 40) < 1e-6);
+    assert.equal(ch.effectiveDeadNs, 12_500);
+    assert.equal(ch.deadClamped, true);
+    assert.equal(ch.pulseSwallowed, 'LS');
+    assert.equal(ch.hasPwmEdges, false);
+    assert.equal(ch.pwmTimingStatus, 'WARN');
+    assert.equal(ch.parts.pCond, 0);
+    assert.equal(ch.parts.pSw, 0);
+    assert.equal(ch.parts.pGateMos, 0);
+    assert.ok(ch.parts.pDead > 0, `Expected LS body diode P_dead > 0, got ${ch.parts.pDead}`);
+    assert.ok(Math.abs(ch.pPwmTotal - ch.parts.pDead) < 1e-9);
+  }
+
+  // Test C & D: Waveform push succeeds without error and matches WCCA HS/LS losses closely
+  const hsCfg = { ...baseCfg, bridgeSide: 'HIGH_SIDE' as const };
+  const packet = buildWavePacket(dev, hsCfg, {
+    ...defaultWaveOptions,
+    channel: 'typ',
+    cycles: 2,
+    overlay: false,
+    recovery: true,
+  });
+  const traces = packet.runs[0].capture.traces;
+  const byName = (name: string) => traces.find((t) => t.name === name)!;
+
+  // PWM_HS switches, PWM_LS is identically 0, Vgs_LS is identically 0, Ig_LS is identically 0
+  const pwmHs = byName('PWM_HS').v;
+  const pwmLs = byName('PWM_LS').v;
+  const vgsHs = byName('Vgs_HS').v;
+  const vgsLs = byName('Vgs_LS').v;
+  const igLs = byName('Ig_LS').v;
+  const idLs = byName('Id_LS').v;
+  const deadTr = byName('DeadTime');
+
+  const maxOf = (arr: Float32Array) => arr.reduce((m, x) => (x > m ? x : m), -Infinity);
+  const minOf = (arr: Float32Array) => arr.reduce((m, x) => (x < m ? x : m), Infinity);
+
+  assert.ok(maxOf(pwmHs) > 0.5 && minOf(pwmHs) < 0.5);
+  assert.ok(pwmLs.every((v) => v === 0), 'Expected PWM_LS to stay 0 when LS is swallowed');
+  assert.ok(maxOf(vgsHs) > 9 && minOf(vgsHs) < 0.5);
+  assert.ok(vgsLs.every((v) => v === 0), 'Expected Vgs_LS to stay 0 when LS is swallowed');
+  assert.ok(igLs.every((v) => v === 0), 'Expected Ig_LS to stay 0 when LS is swallowed');
+  assert.ok(minOf(idLs) < -19, 'Expected Id_LS to carry negative body-diode freewheeling current');
+
+  let deadArea = 0;
+  for (let i = 0; i + 1 < deadTr.t.length; i++) {
+    deadArea += 0.5 * (deadTr.v[i] + deadTr.v[i + 1]) * (deadTr.t[i + 1] - deadTr.t[i]);
+  }
+  const deadMean = deadArea / Math.max(1e-18, deadTr.t[deadTr.t.length - 1] - deadTr.t[0]);
+  assert.ok(Math.abs(deadMean - 0.4) < 0.01, `Expected DeadTime mean ~0.40, got ${deadMean}`);
+
+  const { tab } = convertWavePacketToScopeTab(packet);
+  const snap = computeUnifiedThermalSnapshot({
+    channels: Object.values(tab.channels),
+    globalMap: {
+      ...createEmptyGlobalChannelMap('half_bridge'),
+      vhgs: 'mos_vgs_hs',
+      vhds: 'mos_vds_hs',
+      ihds: 'mos_id_hs',
+      vlgs: 'mos_vgs_ls',
+      vlds: 'mos_vds_ls',
+      ilds: 'mos_id_ls',
+    },
+  });
+  assert.ok(snap.valid);
+  const hsAudit = packet.runs[0].capture.audit;
+  assert.ok(
+    Math.abs(hsAudit.highW - hsRes.typ.pPwmTotal) < 0.01,
+    `HS waveform audit (${hsAudit.highW}) vs WCCA (${hsRes.typ.pPwmTotal})`,
+  );
+  assert.ok(
+    Math.abs(hsAudit.lowW! - lsRes.typ.pPwmTotal) < 0.01,
+    `LS waveform audit (${hsAudit.lowW}) vs WCCA (${lsRes.typ.pPwmTotal})`,
+  );
+  assert.ok(
+    Math.abs(snap.highSide!.loss.pModelPlossTotalW! - hsRes.typ.pPwmTotal) < 0.01,
+    `HS scope P_heat (${snap.highSide!.loss.pModelPlossTotalW}) vs WCCA (${hsRes.typ.pPwmTotal})`,
+  );
+  assert.ok(
+    Math.abs(snap.lowSide!.loss.pModelPlossTotalW! - lsRes.typ.pPwmTotal) < 0.01,
+    `LS scope P_heat (${snap.lowSide!.loss.pModelPlossTotalW}) vs WCCA (${lsRes.typ.pPwmTotal})`,
+  );
+
+  // Test E: Continuous dead-time sweep across 12.5us boundary — no jump to 100%, flat plateau above 12.5us
+  const sweepDead = [12_000, 12_499, 12_500, 12_501, 16_000, 20_000];
+  const sweepRes = sweepDead.map(
+    (dNs) => evaluateDevice(dev, { ...hsCfg, tdeadNs: makeManualParam(dNs, dNs, dNs) }).typ!,
+  );
+  assert.ok(Math.abs(sweepRes[1].pPwmTotal - sweepRes[2].pPwmTotal) < 0.05);
+  for (const r of sweepRes.slice(2)) {
+    assert.ok(Math.abs(r.pPwmTotal - sweepRes[2].pPwmTotal) < 1e-9);
+    assert.ok(Math.abs(r.dutyEffPct - 60) < 1e-6);
+    assert.equal(r.hasPwmEdges, true);
+  }
+
+  // Test F: D=20% (HS swallowed, LS active) and D=50%, 40us (both swallowed) + RL clamped dead-time
+  const hsSwallowedCfg = { ...baseCfg, bridgeSide: 'LOW_SIDE' as const, dutyPct: makeManualParam(20, 20, 20) };
+  const rLs20 = evaluateDevice(dev, hsSwallowedCfg);
+  assert.equal(rLs20.error, null);
+  assert.ok(rLs20.typ);
+  assert.equal(rLs20.typ.pulseSwallowed, 'HS');
+  assert.equal(rLs20.typ.lsHasPwmEdges, true);
+  assert.equal(rLs20.typ.hsHasPwmEdges, false);
+  assert.ok(Math.abs(rLs20.typ.dutyEffPct - 60) < 1e-6);
+  // Waveform capture must also succeed when HS is swallowed & LS is active
+  const capLs20 = captureMos(dev, hsSwallowedCfg, { ...defaultWaveOptions, channel: 'typ', cycles: 2 });
+  assert.ok(capLs20.capture.traces.some((tr) => tr.name === 'Vgs_LS' && maxOf(tr.v) > 9));
+
+  const bothSwallowedCfg = {
+    ...baseCfg,
+    bridgeSide: 'LOW_SIDE' as const,
+    dutyPct: makeManualParam(50, 50, 50),
+    tdeadNs: makeManualParam(40_000, 40_000, 40_000),
+  };
+  const rBoth = evaluateDevice(dev, bothSwallowedCfg);
+  assert.equal(rBoth.error, null);
+  assert.ok(rBoth.typ);
+  assert.equal(rBoth.typ.pulseSwallowed, 'BOTH');
+  assert.equal(rBoth.typ.deadDutyPct, 100);
+  assert.equal(rBoth.typ.hasPwmEdges, false);
+  assert.equal(rBoth.typ.pwmTimingStatus, 'WARN');
+  assert.ok(rBoth.typ.parts.pDead > 0);
+  const capBoth = captureMos(dev, bothSwallowedCfg, { ...defaultWaveOptions, channel: 'typ', cycles: 2 });
+  assert.ok(capBoth.capture.traces.find((tr) => tr.name === 'DeadTime')!.v.every((v) => v === 1));
+
+  // RL load with clamped dead-time (previously rejected or collapsed to static DC)
+  const rlClampedCfg = {
+    ...hsCfg,
+    singleSwitchLoadType: 'RL' as const,
+    loadRMilliohm: 300,
+    loadLUh: 80,
+  };
+  const rRlClamped = evaluateDevice(dev, rlClampedCfg);
+  assert.equal(rRlClamped.error, null);
+  assert.ok(rRlClamped.typ && rRlClamped.typ.rl);
+  assert.equal(rRlClamped.typ.deadClamped, true);
+  assert.equal(rRlClamped.typ.hasPwmEdges, true);
+  assert.ok(rRlClamped.typ.rl.peakA > rRlClamped.typ.rl.valleyA);
+  assert.ok(Number.isFinite(rRlClamped.typ.pPwmTotal));
+});
+

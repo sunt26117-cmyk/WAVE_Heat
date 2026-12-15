@@ -456,7 +456,7 @@ export function ConfigSidebar({
               />
               {isHalfBridge && (
                 <p className="text-[10.5px] text-fg-muted leading-snug">
-                  指令 D 经对称死区后：D_hs=D-t_dead·f_sw，D_ls=1-D-t_dead·f_sw，D_dead=2·t_dead·f_sw（恒和100%）
+                  指令 D 经对称死区后：单边死区上限为 min(D, 1−D)·T，超限时自动限幅并告警（不改写输入值）；D_hs + D_ls + D_dead 恒等于 100%。
                 </p>
               )}
             </div>

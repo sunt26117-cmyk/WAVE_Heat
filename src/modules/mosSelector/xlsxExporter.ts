@@ -12,9 +12,36 @@ import { saveFileDesktopAware, type SaveFileResult } from '../desktopBridge';
 
 type CellInput = string | number | null | undefined | { v: string | number | null | undefined; s?: number };
 
+export interface ExcelChartSeries {
+  name: string;
+  colorHex: string;
+  xFormula: string;
+  yFormula: string;
+  xValues: number[];
+  yValues: (number | null)[];
+}
+
+export interface ExcelScatterChartSpec {
+  title: string;
+  xAxisTitle: string;
+  yAxisTitle: string;
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+  minX: number;
+  maxX: number;
+  maxY: number;
+  showMarkers: boolean;
+  series: ExcelChartSeries[];
+}
+
 export interface SheetDefinition {
   name: string;
   rows: CellInput[][];
+  charts?: ExcelScatterChartSpec[];
+  freezeHeader?: boolean;
+  uniformColumns?: { count: number; width: number };
 }
 
 const CRC32_TABLE = (() => {
@@ -126,7 +153,22 @@ export function colName(idx: number): string {
   return s;
 }
 
-export function buildSheetXml(rows: CellInput[][]): string {
+function cleanSheetName(n: string): string {
+  return n.replace(/[\[\]:*?\/\\]/g, '_').slice(0, 31);
+}
+
+function quoteSheetName(n: string): string {
+  return `'${cleanSheetName(n).replace(/'/g, "''")}'`;
+}
+
+export function buildSheetXml(
+  rows: CellInput[][],
+  options?: {
+    hasDrawing?: boolean;
+    freezeHeader?: boolean;
+    uniformColumns?: { count: number; width: number };
+  },
+): string {
   const colWidths: number[] = [];
   const rowXmls = rows
     .map((row, rIdx) => {
@@ -145,26 +187,185 @@ export function buildSheetXml(rows: CellInput[][]): string {
               : String(val).replace(/[^\x00-\xff]/g, 'xx').length;
           colWidths[cIdx] = Math.min(56, Math.max(colWidths[cIdx] || 10, len + 3));
 
+          if (val === null || val === undefined || val === '') {
+            return `<c r="${ref}" s="${st}"/>`;
+          }
           if (typeof val === 'number' && Number.isFinite(val)) {
             return `<c r="${ref}" s="${st}"><v>${val}</v></c>`;
           }
-          return `<c r="${ref}" t="inlineStr" s="${st}"><is><t>${xmlEsc(val ?? '')}</t></is></c>`;
+          return `<c r="${ref}" t="inlineStr" s="${st}"><is><t>${xmlEsc(val)}</t></is></c>`;
         })
         .join('');
       return `<row r="${rIdx + 1}">${cellsXml}</row>`;
     })
     .join('');
 
-  const colsXml = `<cols>${colWidths
-    .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
-    .join('')}</cols>`;
+  const colsXml = options?.uniformColumns
+    ? `<cols><col min="1" max="${options.uniformColumns.count}" width="${options.uniformColumns.width}" customWidth="1"/></cols>`
+    : colWidths.length > 0
+      ? `<cols>${colWidths
+          .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
+          .join('')}</cols>`
+      : '';
+
+  const freezeHeader = options?.freezeHeader ?? true;
+  const sheetViewXml = freezeHeader
+    ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`
+    : `<sheetViews><sheetView workbookViewId="0"/></sheetViews>`;
+
+  const drawingXml = options?.hasDrawing ? `<drawing r:id="rId1"/>` : '';
+  const relNs = options?.hasDrawing
+    ? ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    : '';
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"${relNs}>
+  ${sheetViewXml}
   ${colsXml}
   <sheetData>${rowXmls}</sheetData>
+  ${drawingXml}
 </worksheet>`;
+}
+
+function buildNumCacheXml(values: (number | null)[], formatCode: string): string {
+  const pts = values
+    .map((v, idx) =>
+      typeof v === 'number' && Number.isFinite(v)
+        ? `<c:pt idx="${idx}"><c:v>${v}</c:v></c:pt>`
+        : '',
+    )
+    .join('');
+  return `<c:numCache><c:formatCode>${formatCode}</c:formatCode><c:ptCount val="${values.length}"/>${pts}</c:numCache>`;
+}
+
+function buildAxisTitleXml(text: string): string {
+  return `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="950" b="0"><a:solidFill><a:srgbClr val="475569"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:defRPr></a:pPr><a:r><a:rPr lang="zh-CN" sz="950" b="0"><a:solidFill><a:srgbClr val="475569"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:rPr><a:t>${xmlEsc(text)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>`;
+}
+
+function buildChartXml(chart: ExcelScatterChartSpec, chartIndex: number): string {
+  const xAxId = 100000 + chartIndex * 10 + 1;
+  const yAxId = 100000 + chartIndex * 10 + 2;
+  const scatterStyle = chart.showMarkers ? 'lineMarker' : 'line';
+
+  const seriesXml = chart.series
+    .map((s, sIdx) => {
+      const hex = s.colorHex.replace(/^#/, '').toUpperCase();
+      const markerXml = chart.showMarkers
+        ? `<c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="15875"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill></a:ln></c:spPr></c:marker>`
+        : `<c:marker><c:symbol val="none"/></c:marker>`;
+
+      return `<c:ser>
+        <c:idx val="${sIdx}"/>
+        <c:order val="${sIdx}"/>
+        <c:tx><c:v>${xmlEsc(s.name)}</c:v></c:tx>
+        <c:spPr><a:ln w="25400" cap="rnd"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill><a:round/></a:ln></c:spPr>
+        ${markerXml}
+        <c:xVal><c:numRef><c:f>${xmlEsc(s.xFormula)}</c:f>${buildNumCacheXml(s.xValues, '0.00')}</c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>${xmlEsc(s.yFormula)}</c:f>${buildNumCacheXml(s.yValues, '0.000')}</c:numRef></c:yVal>
+        <c:smooth val="0"/>
+      </c:ser>`;
+    })
+    .join('');
+
+  const tickTxPr = `<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="900"><a:solidFill><a:srgbClr val="475569"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:defRPr></a:pPr><a:endParaRPr lang="zh-CN"/></a:p></c:txPr>`;
+  const legendTxPr = `<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="900"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:defRPr></a:pPr><a:endParaRPr lang="zh-CN"/></a:p></c:txPr>`;
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:date1904 val="0"/>
+  <c:lang val="zh-CN"/>
+  <c:roundedCorners val="0"/>
+  <c:chart>
+    <c:title>
+      <c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1100" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:defRPr></a:pPr><a:r><a:rPr lang="zh-CN" sz="1100" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:rPr><a:t>${xmlEsc(chart.title)}</a:t></a:r></a:p></c:rich></c:tx>
+      <c:overlay val="0"/>
+    </c:title>
+    <c:autoTitleDeleted val="0"/>
+    <c:plotArea>
+      <c:layout/>
+      <c:scatterChart>
+        <c:scatterStyle val="${scatterStyle}"/>
+        <c:varyColors val="0"/>
+        ${seriesXml}
+        <c:dLbls><c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>
+        <c:axId val="${xAxId}"/>
+        <c:axId val="${yAxId}"/>
+      </c:scatterChart>
+      <c:valAx>
+        <c:axId val="${xAxId}"/>
+        <c:scaling><c:orientation val="minMax"/><c:min val="${chart.minX}"/><c:max val="${chart.maxX}"/></c:scaling>
+        <c:delete val="0"/>
+        <c:axPos val="b"/>
+        <c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>
+        ${buildAxisTitleXml(chart.xAxisTitle)}
+        <c:numFmt formatCode="0" sourceLinked="0"/>
+        <c:majorTickMark val="out"/>
+        <c:minorTickMark val="none"/>
+        <c:tickLblPos val="nextTo"/>
+        <c:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="94A3B8"/></a:solidFill></a:ln></c:spPr>
+        ${tickTxPr}
+        <c:crossAx val="${yAxId}"/>
+        <c:crosses val="min"/>
+        <c:crossBetween val="between"/>
+      </c:valAx>
+      <c:valAx>
+        <c:axId val="${yAxId}"/>
+        <c:scaling><c:orientation val="minMax"/><c:min val="0"/><c:max val="${chart.maxY}"/></c:scaling>
+        <c:delete val="0"/>
+        <c:axPos val="l"/>
+        <c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>
+        ${buildAxisTitleXml(chart.yAxisTitle)}
+        <c:numFmt formatCode="0.0" sourceLinked="0"/>
+        <c:majorTickMark val="out"/>
+        <c:minorTickMark val="none"/>
+        <c:tickLblPos val="nextTo"/>
+        <c:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="94A3B8"/></a:solidFill></a:ln></c:spPr>
+        ${tickTxPr}
+        <c:crossAx val="${xAxId}"/>
+        <c:crosses val="min"/>
+        <c:crossBetween val="between"/>
+      </c:valAx>
+    </c:plotArea>
+    <c:legend>
+      <c:legendPos val="b"/>
+      <c:overlay val="0"/>
+      ${legendTxPr}
+    </c:legend>
+    <c:plotVisOnly val="1"/>
+    <c:dispBlanksAs val="gap"/>
+    <c:showDLblsOverMax val="0"/>
+  </c:chart>
+  <c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></c:spPr>
+</c:chartSpace>`;
+}
+
+function buildDrawingXml(charts: ExcelScatterChartSpec[]): string {
+  const anchors = charts
+    .map(
+      (c, localIdx) => `<xdr:twoCellAnchor>
+    <xdr:from><xdr:col>${c.fromCol}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${c.fromRow}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+    <xdr:to><xdr:col>${c.toCol}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${c.toRow}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+    <xdr:graphicFrame macro="">
+      <xdr:nvGraphicFramePr>
+        <xdr:cNvPr id="${localIdx + 2}" name="${xmlEsc(c.title)}"/>
+        <xdr:cNvGraphicFramePr/>
+      </xdr:nvGraphicFramePr>
+      <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+      <a:graphic>
+        <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+          <c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId${localIdx + 1}"/>
+        </a:graphicData>
+      </a:graphic>
+    </xdr:graphicFrame>
+    <xdr:clientData/>
+  </xdr:twoCellAnchor>`,
+    )
+    .join('');
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  ${anchors}
+</xdr:wsDr>`;
 }
 
 export function buildXlsxBytes(sheets: SheetDefinition[]): Uint8Array {
@@ -211,7 +412,72 @@ export function buildXlsxBytes(sheets: SheetDefinition[]): Uint8Array {
   </cellXfs>
 </styleSheet>`;
 
-  const cleanName = (n: string) => n.replace(/[\[\]:*?\/\\]/g, '_').slice(0, 31);
+  const drawingOverrides: string[] = [];
+  const chartOverrides: string[] = [];
+  const extraFiles: { name: string; content: string }[] = [];
+
+  let drawingSeq = 0;
+  let chartSeq = 0;
+
+  sheets.forEach((s, i) => {
+    const sheetNum = i + 1;
+    const charts = s.charts && s.charts.length > 0 ? s.charts : [];
+    const hasDrawing = charts.length > 0;
+
+    extraFiles.push({
+      name: `xl/worksheets/sheet${sheetNum}.xml`,
+      content: buildSheetXml(s.rows, {
+        hasDrawing,
+        freezeHeader: s.freezeHeader ?? true,
+        uniformColumns: s.uniformColumns,
+      }),
+    });
+
+    if (hasDrawing) {
+      drawingSeq += 1;
+      const drawingId = drawingSeq;
+      drawingOverrides.push(
+        `<Override PartName="/xl/drawings/drawing${drawingId}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`,
+      );
+
+      extraFiles.push({
+        name: `xl/worksheets/_rels/sheet${sheetNum}.xml.rels`,
+        content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${drawingId}.xml"/>
+</Relationships>`,
+      });
+
+      const drawingRels: string[] = [];
+      charts.forEach((chart, localIdx) => {
+        chartSeq += 1;
+        const chartId = chartSeq;
+        chartOverrides.push(
+          `<Override PartName="/xl/charts/chart${chartId}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`,
+        );
+        drawingRels.push(
+          `<Relationship Id="rId${localIdx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart${chartId}.xml"/>`,
+        );
+        extraFiles.push({
+          name: `xl/charts/chart${chartId}.xml`,
+          content: buildChartXml(chart, chartId),
+        });
+      });
+
+      extraFiles.push({
+        name: `xl/drawings/drawing${drawingId}.xml`,
+        content: buildDrawingXml(charts),
+      });
+      extraFiles.push({
+        name: `xl/drawings/_rels/drawing${drawingId}.xml.rels`,
+        content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  ${drawingRels.join('')}
+</Relationships>`,
+      });
+    }
+  });
+
   const files: { name: string; content: string }[] = [
     {
       name: '[Content_Types].xml',
@@ -227,6 +493,8 @@ export function buildXlsxBytes(sheets: SheetDefinition[]): Uint8Array {
         `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
     )
     .join('')}
+  ${drawingOverrides.join('')}
+  ${chartOverrides.join('')}
 </Types>`,
     },
     {
@@ -242,7 +510,7 @@ export function buildXlsxBytes(sheets: SheetDefinition[]): Uint8Array {
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
     ${sheets
-      .map((s, i) => `<sheet name="${xmlEsc(cleanName(s.name))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
+      .map((s, i) => `<sheet name="${xmlEsc(cleanSheetName(s.name))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`)
       .join('')}
   </sheets>
 </workbook>`,
@@ -261,14 +529,8 @@ export function buildXlsxBytes(sheets: SheetDefinition[]): Uint8Array {
 </Relationships>`,
     },
     { name: 'xl/styles.xml', content: stylesXml },
+    ...extraFiles,
   ];
-
-  sheets.forEach((s, i) => {
-    files.push({
-      name: `xl/worksheets/sheet${i + 1}.xml`,
-      content: buildSheetXml(s.rows),
-    });
-  });
 
   return buildZipBytes(files);
 }
@@ -590,8 +852,33 @@ export function exportWccaReportToXlsx(
   });
 }
 
+const EXCEL_CURVE_PALETTE = [
+  'DC2626',
+  '1D4ED8',
+  '15803D',
+  '9333EA',
+  'D97706',
+  '0891B2',
+  'BE185D',
+  '475569',
+];
+
+function computeNiceAxisMax(values: (number | null)[]): number {
+  let peak = 0;
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > peak) peak = v;
+  }
+  if (peak <= 0) return 1;
+  const padded = peak * 1.12;
+  const exp = Math.pow(10, Math.floor(Math.log10(padded)));
+  const norm = padded / exp;
+  const nice = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  return Number((nice * exp).toPrecision(6));
+}
+
 /**
- * 构建多管 25°C & 125°C 电流-稳态功耗对比专用 Excel（4 Sheet）
+ * 构建多管 25°C & 125°C 电流-稳态功耗对比专用 Excel（6 Sheet：4 张数据表 + 2 张独立曲线图总览，含 12 张原生 Excel 折线图）
+ * 覆盖 PWM 稳态与 100% 直通导通 × Max/Typ/Min × 25°C/125°C 全部 12 组独立图表。
  */
 export function buildMultiMosSweepSheets(
   projectName: string,
@@ -603,12 +890,22 @@ export function buildMultiMosSweepSheets(
   const H = (arr: string[]): CellInput[] => arr.map((v) => ({ v, s: 1 }));
   const N3 = (v: number | null | undefined): CellInput =>
     typeof v === 'number' && Number.isFinite(v) ? { v: Number(v.toFixed(4)), s: 6 } : 'N/A';
+  // 曲线数据表中的无效点留空单元格（避免 Excel 散点/折线图将文本 'N/A' 绘制为 0）
+  const N3Plot = (v: number | null | undefined): CellInput =>
+    typeof v === 'number' && Number.isFinite(v) ? { v: Number(v.toFixed(4)), s: 6 } : { v: null, s: 6 };
   const N2 = (v: number | null | undefined): CellInput =>
     typeof v === 'number' && Number.isFinite(v) ? { v: Number(v.toFixed(2)), s: 7 } : 'N/A';
   const stStyle = (s: string) =>
     s === 'PASS' ? 2 : s === 'WARN' ? 3 : s === 'FAIL' ? 4 : 0;
 
-  // Sheet 1: 稳态工况与 25°C/125°C 多管对比汇总
+  const SHEET_S1 = '1_25C与125C多管汇总';
+  const SHEET_S2 = '2_25C多管PI曲线_三值';
+  const SHEET_S3 = '3_125C多管PI曲线_三值';
+  const SHEET_S4 = '4_25C与125C直通PI曲线';
+  const SHEET_S5 = '5_PWM电流功率图_25C_125C';
+  const SHEET_S6 = '6_直通电流功率图_25C_125C';
+
+  // Sheet 1: 稳态工况与 25°C/125°C 多管对比汇总（含 PWM 与 100% 直通三值）
   const s1: CellInput[][] = [
     H([
       'MOS 型号',
@@ -623,6 +920,12 @@ export function buildMultiMosSweepSheets(
       '125°C PWM Min(W)',
       '125°C PWM Typ(W)',
       '125°C PWM Max(W)',
+      '25°C 直通 Min(W)',
+      '25°C 直通 Typ(W)',
+      '25°C 直通 Max(W)',
+      '125°C 直通 Min(W)',
+      '125°C 直通 Typ(W)',
+      '125°C 直通 Max(W)',
       '综合 WCCA 结论',
     ]),
   ];
@@ -654,6 +957,12 @@ export function buildMultiMosSweepSheets(
       N3(r125.min?.pPwmTotal),
       N3(r125.typ?.pPwmTotal),
       N3(r125.max?.pPwmTotal),
+      N3(r25.min?.pBypass),
+      N3(r25.typ?.pBypass),
+      N3(r25.max?.pBypass),
+      N3(r125.min?.pBypass),
+      N3(r125.typ?.pBypass),
+      N3(r125.max?.pBypass),
       { v: rMain.overallVerdict, s: stStyle(rMain.overallVerdict) },
     ]);
   }
@@ -677,7 +986,7 @@ export function buildMultiMosSweepSheets(
     `${currents[0] ?? 0}A ~ ${currents[currents.length - 1] ?? 0}A (${currents.length} 点)`,
   ]);
 
-  // Sheet 2: Tj = 25°C 多管 P-I 曲线（Min / Typ / Max）
+  // Sheet 2: Tj = 25°C 多管 PWM P-I 曲线（Min / Typ / Max）
   const h25 = ['负载电流 I (A)'];
   for (const s of series25) {
     h25.push(`${s.part}_25C_PWM_Min(W)`);
@@ -689,12 +998,12 @@ export function buildMultiMosSweepSheets(
     const row: CellInput[] = [N2(I)];
     for (const s of series25) {
       const pt = s.pts[rowIdx];
-      row.push(N3(pt?.pwmMin), N3(pt?.pwmTyp), N3(pt?.pwmMax));
+      row.push(N3Plot(pt?.pwmMin), N3Plot(pt?.pwmTyp), N3Plot(pt?.pwmMax));
     }
     s2.push(row);
   });
 
-  // Sheet 3: Tj = 125°C 多管 P-I 曲线（Min / Typ / Max）
+  // Sheet 3: Tj = 125°C 多管 PWM P-I 曲线（Min / Typ / Max）
   const h125 = ['负载电流 I (A)'];
   for (const s of series125) {
     h125.push(`${s.part}_125C_PWM_Min(W)`);
@@ -706,18 +1015,20 @@ export function buildMultiMosSweepSheets(
     const row: CellInput[] = [N2(I)];
     for (const s of series125) {
       const pt = s.pts[rowIdx];
-      row.push(N3(pt?.pwmMin), N3(pt?.pwmTyp), N3(pt?.pwmMax));
+      row.push(N3Plot(pt?.pwmMin), N3Plot(pt?.pwmTyp), N3Plot(pt?.pwmMax));
     }
     s3.push(row);
   });
 
-  // Sheet 4: 25°C & 125°C 100% 直通导通 P-I 曲线（Min / Typ / Max）
+  // Sheet 4: 25°C & 125°C 100% 直通导通 P-I 曲线（完整 Min / Typ / Max）
   const hBypass = ['负载电流 I (A)'];
   for (const s of series25) {
+    hBypass.push(`${s.part}_25C_直通_Min(W)`);
     hBypass.push(`${s.part}_25C_直通_Typ(W)`);
     hBypass.push(`${s.part}_25C_直通_Max(W)`);
   }
   for (const s of series125) {
+    hBypass.push(`${s.part}_125C_直通_Min(W)`);
     hBypass.push(`${s.part}_125C_直通_Typ(W)`);
     hBypass.push(`${s.part}_125C_直通_Max(W)`);
   }
@@ -726,20 +1037,140 @@ export function buildMultiMosSweepSheets(
     const row: CellInput[] = [N2(I)];
     for (const s of series25) {
       const pt = s.pts[rowIdx];
-      row.push(N3(pt?.bypassTyp), N3(pt?.bypassMax));
+      row.push(N3Plot(pt?.bypassMin), N3Plot(pt?.bypassTyp), N3Plot(pt?.bypassMax));
     }
     for (const s of series125) {
       const pt = s.pts[rowIdx];
-      row.push(N3(pt?.bypassTyp), N3(pt?.bypassMax));
+      row.push(N3Plot(pt?.bypassMin), N3Plot(pt?.bypassTyp), N3Plot(pt?.bypassMax));
     }
     s4.push(row);
   });
 
+  // Sheet 5 & Sheet 6: 原生 Excel 电流-功率独立曲线图（左列 25°C，右列 125°C；第1行 Max，第2行 Typ，第3行 Min）
+  const pwmCharts: ExcelScatterChartSpec[] = [];
+  const bypassCharts: ExcelScatterChartSpec[] = [];
+
+  if (currents.length > 0 && series25.length > 0) {
+    const lastRow = currents.length + 1;
+    const xValues = currents.map((v) => Number(v.toFixed(2)));
+    const minX = xValues[0] ?? 0;
+    const maxX = Math.max(xValues[xValues.length - 1] ?? 10, minX + 1);
+    const showMarkers = currents.length <= 24;
+
+    const toRoundedVals = (
+      seriesList: SweepSeries[],
+      key: 'pwmMin' | 'pwmTyp' | 'pwmMax' | 'bypassMin' | 'bypassTyp' | 'bypassMax',
+    ) =>
+      seriesList.map((s) =>
+        currents.map((_, rIdx) => {
+          const v = s.pts[rIdx]?.[key];
+          return typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(4)) : null;
+        }),
+      );
+
+    const buildPairCharts = (
+      target: ExcelScatterChartSpec[],
+      modeLabel: string,
+      rowBandIdx: number,
+      channelLabel: string,
+      key: 'pwmMin' | 'pwmTyp' | 'pwmMax' | 'bypassMin' | 'bypassTyp' | 'bypassMax',
+      sheet25Name: string,
+      sheet125Name: string,
+      colOffset25: (devIdx: number) => number,
+      colOffset125: (devIdx: number) => number,
+    ) => {
+      const vals25 = toRoundedVals(series25, key);
+      const vals125 = toRoundedVals(series125, key);
+      // 同一通道下 25°C 与 125°C 共享 Y 轴上限，直观对比温升带来的功耗放大
+      const sharedMaxY = computeNiceAxisMax([...vals25.flat(), ...vals125.flat()]);
+
+      const fromRow = 3 + rowBandIdx * 19;
+      const toRow = fromRow + 18;
+      const q25 = quoteSheetName(sheet25Name);
+      const q125 = quoteSheetName(sheet125Name);
+
+      target.push({
+        title: `Tj = 25°C · ${modeLabel} · ${channelLabel}`,
+        xAxisTitle: '负载电流 I (A)',
+        yAxisTitle: '稳态功耗 P (W)',
+        fromCol: 0,
+        fromRow,
+        toCol: 10,
+        toRow,
+        minX,
+        maxX,
+        maxY: sharedMaxY,
+        showMarkers,
+        series: series25.map((s, devIdx) => {
+          const yCol = colName(colOffset25(devIdx));
+          return {
+            name: s.part,
+            colorHex: EXCEL_CURVE_PALETTE[devIdx % EXCEL_CURVE_PALETTE.length],
+            xFormula: `${q25}!$A$2:$A$${lastRow}`,
+            yFormula: `${q25}!$${yCol}$2:$${yCol}$${lastRow}`,
+            xValues,
+            yValues: vals25[devIdx],
+          };
+        }),
+      });
+
+      target.push({
+        title: `Tj = 125°C · ${modeLabel} · ${channelLabel}`,
+        xAxisTitle: '负载电流 I (A)',
+        yAxisTitle: '稳态功耗 P (W)',
+        fromCol: 11,
+        fromRow,
+        toCol: 21,
+        toRow,
+        minX,
+        maxX,
+        maxY: sharedMaxY,
+        showMarkers,
+        series: series125.map((s, devIdx) => {
+          const yCol = colName(colOffset125(devIdx));
+          return {
+            name: s.part,
+            colorHex: EXCEL_CURVE_PALETTE[devIdx % EXCEL_CURVE_PALETTE.length],
+            xFormula: `${q125}!$A$2:$A$${lastRow}`,
+            yFormula: `${q125}!$${yCol}$2:$${yCol}$${lastRow}`,
+            xValues,
+            yValues: vals125[devIdx],
+          };
+        }),
+      });
+    };
+
+    // 6 张 PWM 独立图：Max / Typ / Min × (25°C, 125°C)
+    buildPairCharts(pwmCharts, 'PWM 稳态', 0, 'Max 最劣 (WCCA)', 'pwmMax', SHEET_S2, SHEET_S3, (i) => 1 + i * 3 + 2, (i) => 1 + i * 3 + 2);
+    buildPairCharts(pwmCharts, 'PWM 稳态', 1, 'Typ 典型', 'pwmTyp', SHEET_S2, SHEET_S3, (i) => 1 + i * 3 + 1, (i) => 1 + i * 3 + 1);
+    buildPairCharts(pwmCharts, 'PWM 稳态', 2, 'Min 最小', 'pwmMin', SHEET_S2, SHEET_S3, (i) => 1 + i * 3 + 0, (i) => 1 + i * 3 + 0);
+
+    // 6 张 100% 直通独立图：Max / Typ / Min × (25°C, 125°C)
+    const bypass125Base = 1 + series25.length * 3;
+    buildPairCharts(bypassCharts, '100% 直通', 0, 'Max 最劣 (WCCA)', 'bypassMax', SHEET_S4, SHEET_S4, (i) => 1 + i * 3 + 2, (i) => bypass125Base + i * 3 + 2);
+    buildPairCharts(bypassCharts, '100% 直通', 1, 'Typ 典型', 'bypassTyp', SHEET_S4, SHEET_S4, (i) => 1 + i * 3 + 1, (i) => bypass125Base + i * 3 + 1);
+    buildPairCharts(bypassCharts, '100% 直通', 2, 'Min 最小', 'bypassMin', SHEET_S4, SHEET_S4, (i) => 1 + i * 3 + 0, (i) => bypass125Base + i * 3 + 0);
+  }
+
+  const condNote = `工程: ${projectName} · 拓扑: ${cfg.topology} · f_sw=${cfg.topology === 'STATIC_SWITCH' ? 0 : cfg.fswKhz}kHz · Vbus=${fmtBounded(cfg.vbus, 'V')} · 电流扫描: ${currents[0] ?? 0}A ~ ${currents[currents.length - 1] ?? 0}A (${currents.length}点)`;
+
+  const s5Rows: CellInput[][] = [
+    [{ v: '多管 PWM 稳态电流-功耗 (P-I) 独立对比曲线图（左列 Tj = 25°C · 右列 Tj = 125°C · 按 Max / Typ / Min 分行独立成图）', s: 1 }],
+    [{ v: condNote, s: 5 }],
+  ];
+
+  const s6Rows: CellInput[][] = [
+    [{ v: '多管 100% 直通导通电流-功耗 (P-I) 独立对比曲线图（左列 Tj = 25°C · 右列 Tj = 125°C · 按 Max / Typ / Min 分行独立成图）', s: 1 }],
+    [{ v: condNote, s: 5 }],
+  ];
+
   return [
-    { name: '1_25C与125C多管汇总', rows: s1 },
-    { name: '2_25C多管PI曲线_三值', rows: s2 },
-    { name: '3_125C多管PI曲线_三值', rows: s3 },
-    { name: '4_25C与125C直通PI曲线', rows: s4 },
+    { name: SHEET_S1, rows: s1 },
+    { name: SHEET_S2, rows: s2 },
+    { name: SHEET_S3, rows: s3 },
+    { name: SHEET_S4, rows: s4 },
+    { name: SHEET_S5, rows: s5Rows, charts: pwmCharts, freezeHeader: false, uniformColumns: { count: 22, width: 10 } },
+    { name: SHEET_S6, rows: s6Rows, charts: bypassCharts, freezeHeader: false, uniformColumns: { count: 22, width: 10 } },
   ];
 }
 

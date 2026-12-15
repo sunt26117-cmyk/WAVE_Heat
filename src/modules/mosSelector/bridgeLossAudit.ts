@@ -22,7 +22,7 @@ export function bridgeLossAudit(c: Capture, hs: ChannelResult, ls: ChannelResult
   const gateH = trace('P_gate_HS', i => igH[i] ** 2 * hs.gd.rgIntEff);
   const gateLow = trace('P_gate_LS', i => igL[i] ** 2 * ls.gd.rgIntEff);
   const diode = trace('P_dead_LS', i => {
-    const share = (gateL[i] - ls.gd.vthEff) / (ls.gd.vplEff - ls.gd.vthEff);
+    const share = (gateL[i] - ls.gd.vthEff) / Math.max(1e-9, ls.gd.vplEff - ls.gd.vthEff);
     return Math.max(0, irr[i] - idL[i]) * ls.vsdTj * (1 - Math.max(0, Math.min(1, share)));
   });
   // Both terminals already include Irr. Move only the LS share to HS, keeping

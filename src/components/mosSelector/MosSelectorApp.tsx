@@ -530,7 +530,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
       const res = await exportMultiMosSweepToXlsx(projectName, devices, committedCfg, dualSweep);
       if (res.canceled) return;
       if (res.saved) {
-        onNotify(`已导出多管 25°C/125°C P-I 曲线表：${res.path || res.fileName}`, 'info');
+        onNotify(`已导出多管 25°C/125°C P-I 曲线表（含 PWM 与 100% 直通 12 张独立曲线图）：${res.path || res.fileName}`, 'info');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
