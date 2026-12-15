@@ -1,0 +1,37 @@
+03 | 标定状态和计算结果分开。扰动范围由用户提供，表示母线电流单因素敏感度。不能解释为统计置信区间。
+>>> src/modules/focDyno/benchQuality.ts
+import type {CalibrationReport} from './dynoCalibrator'
+import type {MotorParams,SinglePointResult} from './motorPhysics'
+import {reversePoint,usable} from './benchSolve'
+
+export function quality(r:SinglePointResult,p:MotorParams,
+  report:CalibrationReport|null,stale:boolean,mapTorque:number|null,deltaA:number){
+  const notes:string[]=[]
+  if(stale) notes.push('标定输入已变化，请重新标定')
+  if(!report) notes.push('无实测标定')
+  else if(report.status!=='ok') notes.push(report.status==='failed'?'标定失败':'标定有警告')
+  if(!usable(r)) notes.push('无解、零漂、多个候选或电压超限')
+  if(r.alerts.lowSpeed) notes.push('低速，检查零漂和电阻误差')
+  if(r.alerts.lowFreqThermal) notes.push('低电频，请另查相电流及持续时间')
+  const cv=report?.validationMetrics
+  const holdout=cv && cv.validHoldoutCount===cv.holdoutCount &&
+    cv.holdoutCount>=2 && Number.isFinite(cv.valMapeTorquePct)?cv.valMapeTorquePct:null
+  if(holdout===null) notes.push('缺少完整留出验证')
+  const matched=!!report&&!stale&&report.status!=='failed'&&
+    mapTorque!==null&&Number.isFinite(mapTorque)
+  if(!matched) notes.push('没有适用的台架参考')
+  const residual=matched&&usable(r)?r.tEstNm-mapTorque!:null
+  let range:number[]|null=null
+  if(usable(r)&&Number.isFinite(deltaA)&&deltaA>0){
+    const points=[-deltaA,0,deltaA].map(d=>reversePoint(r.vMeasV,r.iBusA+d,r.nRpm,p))
+    if(points.every(x=>usable(x)&&x.mode===r.mode)){
+      const t=points.map(x=>x.tEstNm)
+      range=[Math.min(...t),Math.max(...t)]
+    }else notes.push('电流扰动跨越分支或边界')
+  }else notes.push('未评估电流扰动')
+  const blocked=stale||report?.status==='failed'||!usable(r)
+  return {notes,range,residual,holdout,blocked,
+    label:blocked?'仅诊断':notes.length?'需要复核':'可对照台架'}
+}
+<<<
+保留数据来源和实际误差量，不依靠人为分数决定产品合格。报告 MAPE 在低扭矩区可能失真，要同时查看绝对误差。此处不根据未验证的阈值自动给出安全结论。
