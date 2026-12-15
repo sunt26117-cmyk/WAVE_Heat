@@ -1,0 +1,69 @@
+06 | 自动测试及集成验收
+>>> src/modules/focDyno/benchV3.test.ts
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {makeMap} from './benchMap'
+import {phaseFromDq,torqueRoot} from './benchSolve'
+import {runs,benchEvents} from './benchEvents'
+import type {RuntimeLogRow} from './motorPhysics'
+
+function near(x:number,y:number){assert.ok(Math.abs(x-y)<1e-8,[x,y].join(' vs '))}
+const grid=[1000,1500,2000].flatMap(nRpm=>[2,4,6].map(iBusA=>({
+  nRpm,iBusA,tNm:iBusA*0.02,vBusV:12
+})))
+test('台架正反查与电压分组',()=>{
+  const reverse=makeMap(grid,12,'iBusA')
+  const forward=makeMap(grid,12,'tNm')
+  near(reverse.find(1250,3).value,0.06)
+  near(forward.find(1250,0.06).value,3)
+  near(reverse.find(1300,3.3).weights.reduce((a,b)=>a+b,0),1)
+  assert.equal(reverse.find(1500,4).rows.length,1)
+  assert.throws(()=>reverse.find(900,2))
+  assert.throws(()=>makeMap(grid,24,'tNm'))
+  assert.throws(()=>makeMap([...grid,grid[0]],12,'iBusA'))
+  assert.throws(()=>makeMap(grid,12,'iBusA',0.01,0.2).find(1250,3))
+  assert.throws(()=>makeMap(grid.slice(0,3),12,'iBusA').find(1000,3))
+})
+test('dq 及堵转',()=>{
+  const r=phaseFromDq(-6,8,1500,0.1)
+  near(r.rms!,10/Math.SQRT2)
+  near(r.copper,15)
+  assert.equal(phaseFromDq(0,10,0,0.1).rms,null)
+})
+test('扭矩正解及不可行区域',()=>{
+  near(torqueRoot(0.06,0.001,0.6/1.1).iq,10)
+  near(torqueRoot(0.06,0,-0.6).iq,-10)
+  assert.throws(()=>torqueRoot(0.06,0.001,2))
+})
+test('等待确认，短恢复合并，超时清除',()=>{
+  const input=[1,1,1,0,1,0,0,0].map((v,j)=>({t:j*0.01,hit:!!v,peak:j}))
+  const out=runs(input,0.02,0.02)
+  assert.equal(out.length,1)
+  near(out[0].duration,0.04)
+  assert.equal(out[0].peak,4)
+  assert.equal(out[0].open,false)
+  assert.equal(runs(input,0.03,0.02).length,0)
+  assert.throws(()=>runs([input[0],input[0]],0,0))
+  assert.equal(runs([{...input[0]},{...input[1],t:5,cut:true}],0.01,0).length,0)
+})
+test('无效滤波点不会触发母线异常',()=>{
+  const invalid={timeS:0,nRpm:300,vMeasV:12,iBusFilteredA:NaN,filterValid:false,
+    result:{alerts:{invalidBus:true}}} as RuntimeLogRow
+  assert.deepEqual(benchEvents([invalid],0,0).map(e=>e.name),['采样无效'])
+})
+<<<
+
+项目根目录依次执行
+npx tsx --test src/modules/focDyno/benchV3.test.ts
+npm run lint
+npm test
+npm run build
+
+人工验收
+1. 先保留未改版本的原演示数据结果作对照。无数据、演示、真实导入分别测试。用同一批测点核对原效率图与新查询的坐标含义，避免把两个坐标系混用。
+2. 导入闭环文件执行标定，确认数据分组，切换正反查。改变标定输入但不执行，确认台架查询和反推交接均阻止，之前同步的调制比已清空。
+3. 制造仅第二个功率根满足电压的工况，应取唯一可行根。多可行根、全超压、发电无解都不得自动推送。检查原 Tab 3 单独确认仍有效。
+4. 输入 10 A RMS 的 dq 等效量 Id=0、Iq=14.1421356 A，旋转相电流应约 10 A。零速只给上界。改变 dq 不应修改实测 MAP。
+5. 日志中插入孤立点和大间断，事件不能跨缺口。零电流静止只显示低频提示。手动核对首末时间、恢复和峰值。模拟重建时间轴并检查提示。
+6. 对独立测试批次按电压、温度、转速、扭矩分层验证，报告 MAE、95%分位绝对误差、拒算率及原因。整批留出，不能把被测点放回三角网再报告精度。没有实测相电流时不得宣称电流精度已验证。
+7. 检查中文、窄屏、深色主题、Tauri 离线构建。核对变更只涉及预期文件、依赖及锁文件。未执行通过前不要合并生产分支。
