@@ -1,0 +1,52 @@
+02 | 新增求解适配器，复用本项目的损耗、线束、饱和和电压校验。输入扭矩为有符号的轴端扭矩。电流使用幅值不变 dq 峰值。
+>>> src/modules/focDyno/benchSolve.ts
+import {calcOmegaM,calcP0LossW,forwardVerifyPoint,getEffectiveRsOhm,
+  solveSinglePoint,validateMotorParams,type MotorParams,type SinglePointResult} from './motorPhysics'
+
+export function phaseFromDq(id:number,iq:number,rpm:number,rs:number){
+  if(![id,iq,rpm,rs].every(Number.isFinite)||rs<=0) throw Error('dq 或相电阻无效')
+  const peak=Math.hypot(id,iq)
+  return {peak, rms:rpm===0?null:peak/Math.SQRT2, copper:1.5*rs*peak*peak}
+}
+export function reversePoint(v:number,i:number,n:number,p:MotorParams,confirmed?:number){
+  if(!Number.isFinite(i)) throw Error('缺少母线电流')
+  return solveSinglePoint(v,i,n,p,confirmed)
+}
+export function usable(r:SinglePointResult){
+  const a=r.alerts
+  return Number.isFinite(r.iqA)&&Number.isFinite(r.tEstNm)&&Number.isFinite(r.mCmd)
+    && !a.invalidBus && !a.regenLimit && !a.cmdSat && !a.motorSat
+    && (!a.iqSignAmbiguous || r.iqBranchConfirmed) && !a.zeroDrift
+}
+export function torqueRoot(k:number,beta:number,target:number){
+  if(![k,beta,target].every(Number.isFinite)||k<=0||beta<0) throw Error('扭矩参数无效')
+  const d=k*k-4*beta*target*target
+  if(d<0) throw Error('所需电磁扭矩超过当前饱和模型范围')
+  const iq=2*target/(k+Math.sqrt(d))
+  return {iq,alternate:beta>0&&target!==0&&d>0?1/(beta*iq):null}
+}
+export function mechanicalPoint(v:number,n:number,shaft:number,p:MotorParams){
+  validateMotorParams(p)
+  if(![v,n,shaft].every(Number.isFinite)||v<=0||Math.abs(n)<1e-6)
+    throw Error('需要有效电压、非零转速和轴端扭矩')
+  const target=shaft+calcP0LossW(n,p.p0A,p.p0B)/calcOmegaM(n)
+  const root=torqueRoot(1.5*p.kePrime,p.betaSat,target)
+  const f=forwardVerifyPoint(root.iq,n,v,p)
+  if(f.alerts.invalidBus||!Number.isFinite(f.iBusEstA)) throw Error('线束或母线模型无解')
+  if(f.alerts.cmdSat||f.alerts.motorSat) throw Error('所需电压超限，检查弱磁或电压设置')
+  if(!Number.isFinite(f.tEstNm)||Math.abs(f.tEstNm-shaft)>1e-6*(1+Math.abs(shaft)))
+    throw Error('正向回代误差超限')
+  return {f,root,phase:phaseFromDq(0,root.iq,n,getEffectiveRsOhm(p))}
+}
+<<<
+
+局部修订 src/modules/focDyno/motorPhysics.ts 的 solveSinglePoint。
+在 const feasible = powerRoots.filter(...) 结束后保留 iqCandidatesA 和 selected 的生成。
+替换 const preview = powerRoots[0] 至 iqA = selected ... 三行：
+  const preview = iqCandidatesA[0]
+  needsIqConfirmation = iqCandidatesA.length > 1 && !iqBranchConfirmed
+  iqA = selected ?? preview ?? Number.NaN
+
+若无电压可行根，原有回退保留作超限诊断，必须通过 usable 限制传递，并注明电压超限。多解只预览候选，勿称其已确认。Tab 3 原确认流程保留，若在 Tab 2 增加候选下拉，则输入或参数变化时清空 confirmed。同步检查原测试对 preview 及 needsIqConfirmation 的断言。已确认仍有多根时可用 iqCandidatesA.length 单独说明。
+
+机械正推根据 target=1.5*Ke*Iq/(1+βIq²) 求解。alternate 只是另一数学根，不代表可运行。该模型与任意真实电机的扭矩极限并不等同。实测 dq 模式不虚构未知的 Ld、磁链及磁阻转矩。
