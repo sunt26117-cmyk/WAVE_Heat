@@ -1,0 +1,63 @@
+04 | 新增。按真实时间识别连续事件，容许短恢复。结束时刻取最后一次命中，duration 是首末命中间隔，含合并的短暂恢复。open 表示日志结束仍未完成恢复。采样缺口强制切段。
+>>> src/modules/focDyno/benchEvents.ts
+import type {RuntimeLogRow} from './motorPhysics'
+export type Sample={t:number,hit:boolean,peak:number,cut?:boolean}
+type EventRow={start:number,end:number,duration:number,peak:number,open:boolean}
+export function runs(rows:Sample[],hold:number,recover:number){
+  if(![hold,recover].every(x=>Number.isFinite(x)&&x>=0)) throw Error('持续时间无效')
+  const out:EventRow[]=[]
+  let first=NaN,last=NaN,peak=-Infinity,clear=NaN,prev=-Infinity
+  function close(open=false){
+    if(Number.isFinite(first)&&last-first+1e-9>=hold)
+      out.push({start:first,end:last,duration:last-first,peak,open})
+    first=last=clear=NaN
+    peak=-Infinity
+  }
+  for(const r of rows){
+    if(!Number.isFinite(r.t)||r.t<=prev) throw Error('时间轴必须严格递增')
+    prev=r.t
+    if(r.cut) close()
+    if(!r.hit){
+      if(!Number.isFinite(first)) continue
+      if(last-first+1e-9<hold){close();continue}
+      if(!Number.isFinite(clear)) clear=r.t
+      if(r.t-clear+1e-9>=recover) close()
+      continue
+    }
+    if(Number.isFinite(clear)&&r.t-clear+1e-9>=recover) close()
+    clear=NaN
+    if(!Number.isFinite(first)) first=r.t
+    last=r.t
+    peak=Math.max(peak,r.peak)
+  }
+  close(true)
+  return out
+}
+export function badSample(r:RuntimeLogRow){
+  return r.filterValid===false||!Number.isFinite(r.iBusFilteredA)||
+    !Number.isFinite(r.vMeasV)||!Number.isFinite(r.nRpm)
+}
+export function benchEvents(rows:RuntimeLogRow[],hold=0.05,recover=0.05){
+  function event(name:string,check:(r:RuntimeLogRow)=>boolean,
+    value:(r:RuntimeLogRow)=>number,quality=false){
+    const a=rows.map(r=>{
+      const bad=badSample(r)
+      return {t:r.timeS,cut:!!r.gapBoundary||(!quality&&bad),
+        hit:quality?bad:!bad&&check(r),peak:value(r)}
+    })
+    return runs(a,quality?0:hold,quality?0:recover).map(e=>({...e,name}))
+  }
+  const current=(r:RuntimeLogRow)=>Math.abs(r.iBusFilteredA)
+  return [
+    ...event('采样无效',badSample,()=>NaN,true),
+    ...event('母线异常',r=>r.result.alerts.invalidBus,current),
+    ...event('功率方程无解',r=>r.result.alerts.regenLimit,current),
+    ...event('Iq 待确认',r=>r.result.alerts.iqSignAmbiguous,current),
+    ...event('调制超限',r=>r.result.alerts.cmdSat||r.result.alerts.motorSat,current),
+    ...event('低电频提示',r=>r.result.alerts.lowFreqThermal,current)
+  ].sort((a,b)=>a.start-b.start)
+}
+<<<
+Tab2RuntimeEst.tsx 的 batchAlertsSummary 循环第一行增加 if (badSample(r)) continue
+旧统计外另展示 logProcessed.filter(badSample).length。只改这个循环，不删除波形中的断点。
+低频标题改为“低电频，需结合负载判断”。删除“单相管持续受流”的断言，并将低频红色换成信息色。50 ms 是界面示例，允许用户按日志调整。若原始文件缺时间轴并由导入器补造采样率，在事件表上方持续标注“时间为重建值”，不得当作实测持续时间。旧格式没有 gapBoundary 时需先使用已有时间分段工具标出缺口。
