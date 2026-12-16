@@ -18,7 +18,13 @@ import {
   solveSinglePoint,
 } from '../../modules/focDyno/motorPhysics';
 import { RawRuntimeLogEntry, resolveParamsForSolver } from '../../modules/focDyno/demoData';
-import { detectHeaderEngineeringScale, parseSpreadsheetFile } from '../../modules/focDyno/dynoCalibrator';
+import {
+  CalibrationReport,
+  detectHeaderEngineeringScale,
+  parseSpreadsheetFile,
+} from '../../modules/focDyno/dynoCalibrator';
+import { badSample } from '../../modules/focDyno/benchEvents';
+import { usable } from '../../modules/focDyno/benchSolve';
 import {
   ScopeCurrentUnit,
   ScopeSpeedUnit,
@@ -27,6 +33,7 @@ import {
 } from '../../modules/focDyno/scopeBridge';
 import { getStepFilteredChannels, remapChannelIdForStep } from '../../modules/scopeNavigation';
 import { TabState } from '../../types/models';
+import { BenchReview, BenchTimeline } from './BenchReview';
 import { MultiChannelWaveChart } from './Charts';
 import { SmoothNumberInput } from './SmoothNumberInput';
 import { ScopeBoundNumberField } from './ScopeBoundNumberField';
@@ -34,6 +41,9 @@ import { useFocChartPalette } from './chartTheme';
 
 interface Tab2Props {
   params: MotorParams;
+  report: CalibrationReport | null;
+  stale: boolean;
+  reportKey: string;
   logRows: RawRuntimeLogEntry[];
   logFileName: string;
   activeScopeTab: TabState | null;
@@ -54,6 +64,9 @@ const MODE_LABELS: Record<SinglePointResult['mode'], string> = {
 
 export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
   params,
+  report,
+  stale,
+  reportKey,
   logRows,
   logFileName,
   activeScopeTab,
@@ -70,6 +83,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
   const [vMeas, setVMeas] = useState<number>(Number.NaN);
   const [iBus, setIBus] = useState<number>(Number.NaN);
   const [nRpm, setNRpm] = useState<number>(Number.NaN);
+  const [branchSelection, setBranchSelection] = useState<{ key: string; iq: number } | undefined>(undefined);
 
   // Forward verification state (initialized blank)
   const [fwdIq, setFwdIq] = useState<number>(Number.NaN);
@@ -96,6 +110,8 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
   const [speedUnit, setSpeedUnit] = useState<ScopeSpeedUnit>('rpm');
   const [scopeExtractWarnings, setScopeExtractWarnings] = useState<string[]>([]);
   const [scopeVbusScaleNote, setScopeVbusScaleNote] = useState<string | null>(null);
+  const [reconstructedLogKey, setReconstructedLogKey] = useState<string | null>(null);
+  const logTimeReconstructed = logRows.length > 0 && reconstructedLogKey === logFileName;
 
   useEffect(() => {
     if (!activeScopeTab) return;
@@ -116,28 +132,30 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
 
   const solverParams = useMemo(() => resolveParamsForSolver(params), [params]);
 
+  const branchKey = `${vMeas}|${iBus}|${nRpm}`;
+  const confirmedIqA = branchSelection?.key === branchKey ? branchSelection.iq : undefined;
+
   const singleRes = useMemo(() => {
     if (!solverParams || !Number.isFinite(vMeas) || vMeas <= 0 || !Number.isFinite(iBus) || !Number.isFinite(nRpm)) {
       return null;
     }
-    return solveSinglePoint(vMeas, iBus, nRpm, solverParams);
-  }, [vMeas, iBus, nRpm, solverParams]);
+    return solveSinglePoint(vMeas, iBus, nRpm, solverParams, confirmedIqA);
+  }, [vMeas, iBus, nRpm, solverParams, confirmedIqA]);
+
+  const canUsePoint = !!singleRes && usable(singleRes) && !stale && report?.status !== 'failed';
 
   useEffect(() => {
-    if (!onSolvedModDepthChange || !singleRes) return;
-    if (
-      Number.isFinite(singleRes.mCmd) &&
-      singleRes.mCmd > 0 &&
-      !singleRes.alerts.invalidBus &&
-      !singleRes.alerts.regenLimit
-    ) {
-      onSolvedModDepthChange({
-        modDepthM: singleRes.mCmd,
-        modulation: 'SVPWM',
-        label: `Tab 2 工况 (${Math.round(singleRes.nRpm)} RPM, m=${singleRes.mCmd.toFixed(3)})`,
-      });
+    if (!onSolvedModDepthChange) return;
+    if (subMode !== 'reverse' || !canUsePoint || !singleRes || !(singleRes.mCmd > 0)) {
+      onSolvedModDepthChange(null);
+      return;
     }
-  }, [singleRes, onSolvedModDepthChange]);
+    onSolvedModDepthChange({
+      modDepthM: singleRes.mCmd,
+      modulation: 'SVPWM',
+      label: `Tab 2 稳态 ${Math.round(singleRes.nRpm)} RPM`,
+    });
+  }, [onSolvedModDepthChange, subMode, canUsePoint, singleRes]);
 
   const fwdRes = useMemo(() => {
     if (!solverParams || !Number.isFinite(fwdIq) || !Number.isFinite(fwdN) || !Number.isFinite(fwdV) || fwdV <= 0) {
@@ -166,6 +184,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
   const logFilterDiag = logAudit.filterDiagnostics;
 
   const batchAlertsSummary = useMemo(() => {
+    let invalidSample = 0;
     let lowSpeed = 0;
     let cmdSat = 0;
     let motorSat = 0;
@@ -175,6 +194,10 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
     let invalidBus = 0;
     let iqSignAmbiguous = 0;
     for (const r of logProcessed) {
+      if (badSample(r)) {
+        invalidSample++;
+        continue;
+      }
       if (r.result.alerts.lowSpeed) lowSpeed++;
       if (r.result.alerts.cmdSat) cmdSat++;
       if (r.result.alerts.motorSat) motorSat++;
@@ -184,7 +207,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
       if (r.result.alerts.invalidBus) invalidBus++;
       if (r.result.alerts.iqSignAmbiguous) iqSignAmbiguous++;
     }
-    return { lowSpeed, cmdSat, motorSat, lowFreq, regenLimit, zeroDrift, invalidBus, iqSignAmbiguous };
+    return { invalidSample, lowSpeed, cmdSat, motorSat, lowFreq, regenLimit, zeroDrift, invalidBus, iqSignAmbiguous };
   }, [logProcessed]);
 
   const isLogTimeMonotonic = useMemo(
@@ -281,6 +304,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
       if (!nScale.unit) importWarnings.push('n_rpm 列未声明单位，按 RPM 处理。');
       setScopeExtractWarnings(importWarnings);
       setScopeVbusScaleNote(null);
+      setReconstructedLogKey(!tCol ? ds.fileName : null);
       onUpdateLog(parsed, ds.fileName);
     } catch (err) {
       onNotify(`读取运行日志失败：${err instanceof Error ? err.message : String(err)}`);
@@ -348,6 +372,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
         ? `已按 Vbus 通道单位 "${vbusCh.unit}" 自动乘以 ${audit.vbusScaleV} 换算为 V`
         : null
     );
+    setReconstructedLogKey(null);
     onUpdateLog(audit.rows, `Scope_${activeScopeTab.fileName}`);
     setShowScopePicker(false);
   };
@@ -400,9 +425,39 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
           </div>
         )}
 
-        {res.alerts.iqSignAmbiguous && (
-          <div className="dyno-alert-warn rounded-sm border px-3.5 py-2 text-xs">
-            ▲ 该输入存在多个 Iq 解。显示绝对值最小的解，用于预览。请依据实测相电流或控制指令确认分支。
+        {(res.alerts.iqSignAmbiguous || res.iqCandidatesA.length > 1 || res.iqBranchConfirmed) && (
+          <div className="dyno-alert-warn flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3.5 py-2 text-xs">
+            <span>
+              ▲ 该输入存在多个 Iq 解。当前仅预览候选解，需确认，请依据实测相电流或控制指令确认分支。
+            </span>
+            <label className="flex items-center gap-2 shrink-0">
+              <span className="font-semibold whitespace-nowrap">Iq 分支:</span>
+              <select
+                aria-label="确认 Tab 2 Iq 物理分支"
+                className="dyno-input rounded-sm border px-2 py-0.5 font-mono text-xs font-semibold focus:outline-none cursor-pointer"
+                value={confirmedIqA ?? ''}
+                onChange={(event) =>
+                  setBranchSelection(
+                    event.target.value === '' ? undefined : { key: branchKey, iq: Number(event.target.value) }
+                  )
+                }
+              >
+                <option value="">待确认（预览候选解）</option>
+                {res.iqCandidatesA.map((candidate) => (
+                  <option key={candidate} value={candidate}>
+                    {candidate >= 0 ? '+' : ''}
+                    {candidate.toFixed(4)} A
+                  </option>
+                ))}
+              </select>
+              <span
+                className={`rounded-xs border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                  res.iqBranchConfirmed ? 'dyno-alert-ok' : 'dyno-alert-warn'
+                }`}
+              >
+                {res.iqBranchConfirmed ? '已确认' : '待确认'}
+              </span>
+            </label>
           </div>
         )}
 
@@ -457,15 +512,15 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
 
           <div
             className={`flex items-start gap-2 rounded-sm border px-3 py-2 text-xs ${
-              res.alerts.lowFreqThermal ? 'dyno-alert-danger' : 'dyno-well dyno-text-muted'
+              res.alerts.lowFreqThermal ? 'dyno-alert-info' : 'dyno-well dyno-text-muted'
             }`}
           >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <div>
-              <div className="font-medium dyno-text-primary">堵转 / 极低频发热 (f_e &lt; 3 Hz)</div>
+              <div className="font-medium dyno-text-primary">低电频，需结合负载判断 (f_e &lt; 3 Hz)</div>
               <div className="mt-0.5 font-mono text-[11px] tabular-nums">
                 {res.alerts.lowFreqThermal
-                  ? `✖ f_e=${res.feHz.toFixed(2)} Hz，单相管持续受流`
+                  ? `ⓘ f_e=${res.feHz.toFixed(2)} Hz，请结合实测相电流与持续时间评估温升`
                   : `正常 (f_e=${res.feHz.toFixed(1)} Hz)`}
               </div>
             </div>
@@ -473,9 +528,9 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
         </div>
 
         {!hasAnyWarn && !res.alerts.zeroDrift && (
-          <div className="flex items-center gap-1.5 text-[11px] dyno-alert-ok">
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            <span>运行边界正常，处于线性 SVPWM 与有效信噪比区间内。</span>
+          <div className="flex items-center gap-1.5 text-[11px] dyno-text-muted">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>未触发当前模型阈值，仍需核实实测范围。</span>
           </div>
         )}
       </div>
@@ -531,11 +586,11 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
         {subMode === 'reverse' && (
           <button
             type="button"
-            disabled={!singleRes}
+            disabled={!canUsePoint}
             onClick={() => onSendPointToExport({ vMeasV: vMeas, iBusA: iBus, nRpm })}
             className="dyno-btn-ghost inline-flex items-center gap-1.5 rounded-sm border px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
           >
-            送入 Tab 3 合成三相波形
+            发送上方反推点至 Tab 3
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         )}
@@ -567,7 +622,7 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
                 <span className="rounded-xs border px-2 py-0.5 dyno-alert-warn">▲ 调制比饱和</span>
               )}
               {activeDiagAlerts?.lowFreqThermal && (
-                <span className="rounded-xs border px-2 py-0.5 dyno-alert-danger">✖ 低频/堵转发热</span>
+                <span className="rounded-xs border px-2 py-0.5 dyno-alert-info">ⓘ 低电频，需结合负载判断</span>
               )}
               {activeDiagAlerts?.iqSignAmbiguous && (
                 <span className="rounded-xs border px-2 py-0.5 dyno-alert-warn">▲ 双根/符号歧义</span>
@@ -695,6 +750,17 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
                 请先在左侧填写电机核心参数（极对数 p、空载反电势 Ke&apos;、25°C 线电阻 R_LL）并输入上方 V_meas / I_bus / n，即可执行单点逆向推算与边界诊断。
               </div>
             )}
+
+            <BenchReview
+              key={reportKey}
+              report={report}
+              stale={stale}
+              p={solverParams}
+              r={singleRes}
+              v={vMeas}
+              n={nRpm}
+              i={iBus}
+            />
             </>
           ) : (
             <>
@@ -1075,7 +1141,13 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
           )}
 
           {/* Unified Batch Alert Summary Strip */}
-          <div className="dyno-card grid grid-cols-2 divide-y dyno-divide rounded-sm border font-mono text-xs tabular-nums md:grid-cols-5 md:divide-x md:divide-y-0">
+          <div className="dyno-card grid grid-cols-2 divide-y dyno-divide rounded-sm border font-mono text-xs tabular-nums md:grid-cols-6 md:divide-x md:divide-y-0">
+            <div className="p-3">
+              <div className="font-sans text-[11px] dyno-text-muted">无效采样</div>
+              <div className="mt-1 text-base font-semibold dyno-text-secondary">
+                {logProcessed.length > 0 ? `${batchAlertsSummary.invalidSample} 点` : '--'}
+              </div>
+            </div>
             <div className="p-3">
               <div className="font-sans text-[11px] dyno-text-muted">空载零漂区样本</div>
               <div className="mt-1 text-base font-semibold dyno-accent-text">{logProcessed.length > 0 ? `${batchAlertsSummary.zeroDrift} 点` : '--'}</div>
@@ -1093,10 +1165,14 @@ export const Tab2RuntimeEst: React.FC<Tab2Props> = ({
               <div className="mt-1 text-base font-semibold" style={{ color: 'var(--warn)' }}>{logProcessed.length > 0 ? `${batchAlertsSummary.motorSat} 点` : '--'}</div>
             </div>
             <div className="p-3">
-              <div className="font-sans text-[11px] dyno-text-muted">低频发热 (f_e&lt;3 Hz)</div>
-              <div className="mt-1 text-base font-semibold" style={{ color: 'var(--danger)' }}>{logProcessed.length > 0 ? `${batchAlertsSummary.lowFreq} 点` : '--'}</div>
+              <div className="font-sans text-[11px] dyno-text-muted">低电频，需结合负载判断 (&lt;3 Hz)</div>
+              <div className="mt-1 text-base font-semibold dyno-accent-text">{logProcessed.length > 0 ? `${batchAlertsSummary.lowFreq} 点` : '--'}</div>
             </div>
           </div>
+
+          {logProcessed.length > 0 && (
+            <BenchTimeline rows={logProcessed} timeReconstructed={logTimeReconstructed} />
+          )}
 
           {logProcessed.length === 0 ? (
             <div className="dyno-card flex h-44 items-center justify-center rounded-sm border px-6 text-center text-xs dyno-text-muted">

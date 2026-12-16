@@ -52,7 +52,6 @@ import { ConfigSidebar } from './ConfigSidebar';
 import { ProjectToolbar } from './ProjectToolbar';
 import { CompareTab } from './CompareTab';
 import { WccaDetailTab } from './WccaDetailTab';
-import { SweepTab } from './SweepTab';
 import { LibraryTab } from './LibraryTab';
 
 
@@ -60,7 +59,7 @@ const CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v4';
 const LEGACY_CONFIG_STORAGE_KEY = 'mosfet_wcca_config_v3';
 const PROJECT_META_STORAGE_KEY = 'mosfet_wcca_active_project_meta_v1';
 
-type ActiveTab = 'compare' | 'wcca' | 'sweep' | 'library';
+type ActiveTab = 'compare' | 'wcca' | 'library';
 
 interface SweepRange {
   start: number;
@@ -248,6 +247,19 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
     const valid = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
     const targetIndices = valid.length > 0 ? valid : [safeActiveIdx];
     return runDualTempSweepForDevices(
+      devices,
+      targetIndices,
+      committedCfg,
+      committedSweepRange.start,
+      committedSweepRange.end,
+      committedSweepRange.step,
+    );
+  }, [devices, committedCompareIndices, safeActiveIdx, committedCfg, committedSweepRange]);
+
+  const customSweep = useMemo(() => {
+    const valid = committedCompareIndices.filter((i) => i >= 0 && i < devices.length);
+    const targetIndices = valid.length > 0 ? valid : [safeActiveIdx];
+    return runSweepForDevices(
       devices,
       targetIndices,
       committedCfg,
@@ -591,7 +603,6 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'compare', label: '多管对比选型' },
     { id: 'wcca', label: '单管 WCCA 详评' },
-    { id: 'sweep', label: '电流扫描曲线' },
     { id: 'library', label: '器件库与导入' },
   ];
 
@@ -899,6 +910,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   committedCfg={committedCfg}
                   draftSweepRange={sweepRange}
                   dualSweep={dualSweep}
+                  customSweep={customSweep}
                   isDirty={isDirty}
                   onToggleCompare={handleToggleCompare}
                   onChangeDraftSweepRange={setSweepRange}
@@ -915,27 +927,12 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                   activeIdx={safeActiveIdx}
                   cfg={committedCfg}
                   draftCfg={cfg}
+                  committedSweepRange={committedSweepRange}
                   isDirty={isDirty}
                   onRunCompute={handleRunCompute}
                   onSelectActive={(idx) => setActiveIdx(idx)}
                   onPushWavePacket={handlePushWavePacket}
                   onSwitchToStatic={handleSwitchToStatic}
-                />
-              )}
-
-              {activeTab === 'sweep' && (
-                <SweepTab
-                  devices={devices}
-                  activeIdx={safeActiveIdx}
-                  draftCompareIndices={compareIndices}
-                  committedCompareIndices={committedCompareIndices}
-                  committedCfg={committedCfg}
-                  draftSweepRange={sweepRange}
-                  committedSweepRange={committedSweepRange}
-                  isDirty={isDirty}
-                  onChangeDraftSweepRange={setSweepRange}
-                  onToggleCompare={handleToggleCompare}
-                  onRunCompute={handleRunCompute}
                 />
               )}
             </div>

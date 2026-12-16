@@ -1,15 +1,17 @@
-import { useMemo } from 'react';
-import { Calculator, Play } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Calculator, ChevronDown, ChevronRight, Play } from 'lucide-react';
 import type {
   GateDriveResult,
   MosfetDevice,
   OperatingConfig,
 } from '../../modules/mosSelector/types';
 import { formatSignedRating, isPmosDevice } from '../../modules/mosSelector/polarity';
-import { evaluateDevice } from '../../modules/mosSelector/wccaEngine';
+import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
+import { buildSweepCurrents, evaluateDevice } from '../../modules/mosSelector/wccaEngine';
 import type { WavePacket } from '../../modules/mosSelector/wavePush';
 import { fmtNum, VerdictText } from './StatusText';
 import { FormulaAuditSection } from './FormulaAuditSection';
+import { ThreePhaseInverterSection } from './ThreePhaseInverterSection';
 import { WavePushPanel } from './WavePushPanel';
 
 interface WccaDetailTabProps {
@@ -17,6 +19,7 @@ interface WccaDetailTabProps {
   activeIdx: number;
   cfg: OperatingConfig;
   draftCfg: OperatingConfig;
+  committedSweepRange: { start: number; end: number; step: number };
   isDirty: boolean;
   onRunCompute: () => void;
   onSelectActive: (idx: number) => void;
@@ -42,6 +45,7 @@ export function WccaDetailTab({
   activeIdx,
   cfg,
   draftCfg,
+  committedSweepRange,
   isDirty,
   onRunCompute,
   onSelectActive,
@@ -49,7 +53,16 @@ export function WccaDetailTab({
   onSwitchToStatic,
 }: WccaDetailTabProps) {
   const mos = devices[activeIdx] || devices[0];
+  const [showStepSweep, setShowStepSweep] = useState(false);
   const res = useMemo(() => evaluateDevice(mos, cfg), [mos, cfg]);
+  const sweepCurrents = useMemo(
+    () => buildSweepCurrents(committedSweepRange.start, committedSweepRange.end, committedSweepRange.step),
+    [committedSweepRange],
+  );
+  const stepSweepRows = useMemo(
+    () => (showStepSweep ? sweepCurrents.map((I) => ({ I, r: evaluateDevice(mos, cfg, I) })) : []),
+    [showStepSweep, sweepCurrents, mos, cfg],
+  );
   const isStaticView = res.isPmos || cfg.topology === 'STATIC_SWITCH';
 
   const warnings: { level: 'err' | 'warn'; text: string }[] = [];
@@ -540,6 +553,9 @@ export function WccaDetailTab({
             )}
           </section>
 
+          {/* 三相逆变器 6 开关位置整桥总功耗 + 按需 360° 精细波形互校 */}
+          <ThreePhaseInverterSection mos={mos} cfg={cfg} res={res} />
+
           {/* 功耗分项明细表（含 Min / Typ / Max 三通道与 P_sw 电压沿/电流沿拆项） */}
           <section className="bg-elevated border border-line rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-line flex flex-wrap items-center justify-between gap-2">
@@ -775,8 +791,8 @@ export function WccaDetailTab({
               {isStaticView
                 ? `Max 最劣栅极驱动来源：${res.max.gd.vgsSourceNote || `手动 |Vgs|_min = ${res.max.gd.vgsEff.toFixed(2)} V`}`
                 : cfg.driveMode === 'CC'
-                  ? `Max · VCP 恒流充电 ${fmtNum(res.max.gd.iOnEff * 1000, 2)} mA · 放电 Rg = ${fmtNum(res.max.gd.rTotOff, 3)} Ω，Vgs 低于 ${fmtNum((res.max.gd.sinkLimitA ?? 0) * res.max.gd.rTotOff, 3)} V 后按 Vgs/Rg 放电 · 平台 ${fmtNum(res.max.gd.iOffEff * 1000, 2)} mA（${res.max.gd.clampedOff ? '电阻限流' : '恒流'}）`
-                  : `电阻驱动总环路阻值 (Max通道)：Rtot_on = ${res.max.gd.rTotOn.toFixed(2)} Ω · Rtot_off = ${res.max.gd.rTotOff.toFixed(2)} Ω`}
+                  ? `Max · ${cfg.parallelCount > 1 ? ((res.max.gd.parallelGateDriveMode ?? 'SHARED_DRIVER') === 'SHARED_DRIVER' ? `并联 ${cfg.parallelCount} 颗共用驱动 (÷${cfg.parallelCount}) · ` : `并联 ${cfg.parallelCount} 颗独立驱动 · `) : ''}VCP 恒流充电 ${fmtNum(res.max.gd.iOnEff * 1000, 2)} mA · 放电 Rg = ${fmtNum(res.max.gd.rTotOff, 3)} Ω，Vgs 低于 ${fmtNum((res.max.gd.sinkLimitA ?? 0) * res.max.gd.rTotOff, 3)} V 后按 Vgs/Rg 放电 · 平台 ${fmtNum(res.max.gd.iOffEff * 1000, 2)} mA（${res.max.gd.clampedOff ? '电阻限流' : '恒流'}）`
+                  : `${cfg.parallelCount > 1 ? ((res.max.gd.parallelGateDriveMode ?? 'SHARED_DRIVER') === 'SHARED_DRIVER' ? `并联 ${cfg.parallelCount} 颗共用预驱 (Rdrv×${cfg.parallelCount}) · ` : `并联 ${cfg.parallelCount} 颗独立预驱 · `) : ''}电阻驱动总环路阻值 (Max通道)：Rtot_on = ${res.max.gd.rTotOn.toFixed(2)} Ω · Rtot_off = ${res.max.gd.rTotOff.toFixed(2)} Ω`}
             </div>
           </section>
 
@@ -971,6 +987,93 @@ export function WccaDetailTab({
                 </tbody>
               </table>
             </div>
+          </section>
+
+          {/* 可折叠：当前器件电流步进损耗分项明细表（原电流扫描曲线明细） */}
+          <section className="bg-elevated border border-line rounded-lg overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={showStepSweep}
+              onClick={() => setShowStepSweep((v) => !v)}
+              className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-hover transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                {showStepSweep ? (
+                  <ChevronDown className="w-4 h-4 text-fg-muted shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-fg-muted shrink-0" aria-hidden="true" />
+                )}
+                <h2 className="text-sm font-semibold text-fg">
+                  当前器件电流步进损耗分项表（<span className="font-mono">{mos.meta.part_number}</span>）
+                </h2>
+              </div>
+              <span className="text-xs text-fg-muted font-mono tabular-nums">
+                {committedSweepRange.start}A ~ {committedSweepRange.end}A（步进 {committedSweepRange.step}A · 共 {sweepCurrents.length} 点 · Tj={cfg.tj.min}/{cfg.tj.typ}/{cfg.tj.max}°C）
+              </span>
+            </button>
+
+            {showStepSweep && (
+              <div className="border-t border-line">
+                {usesRl(cfg) && (
+                  <p className="px-4 py-2 text-xs text-accent border-b border-line bg-well/50">
+                    RL 扫描按目标平均电流反算占空比，超出可达范围或时序无效处显示错误信息；直通列按该行电流计算。
+                  </p>
+                )}
+                <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead className="sticky top-0 z-10">
+                      <tr className="bg-panel border-b border-line text-fg-secondary">
+                        <th className="py-2 px-3 text-left font-semibold">电流 (A)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">PWM Min (W)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">PWM Typ (W)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">PWM Max (W)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">直通 Typ (W)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">直通 Max (W)</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">P_cond Max</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">P_sw Max</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">P_dead Max</th>
+                        <th className="py-2 px-2.5 text-right font-semibold">P_rr+oss+g Max</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line font-mono tabular-nums">
+                      {stepSweepRows.map(({ I, r }) => {
+                        if (r.error || !r.min || !r.typ || !r.max) {
+                          return (
+                            <tr key={I}>
+                              <td className="py-2 px-3 font-semibold">{I}</td>
+                              <td colSpan={9} className="py-2 px-3 text-rose-700 dark:text-rose-400 font-sans">
+                                {r.error}
+                              </td>
+                            </tr>
+                          );
+                        }
+                        const mp = r.max.parts;
+                        return (
+                          <tr key={I} className="hover:bg-hover">
+                            <td className="py-2 px-3 font-semibold text-fg">{I}</td>
+                            <td className="py-2 px-2.5 text-right text-emerald-700 dark:text-emerald-400">{fmtNum(r.min.pPwmTotal, 3)}</td>
+                            <td className="py-2 px-2.5 text-right">{fmtNum(r.typ.pPwmTotal, 3)}</td>
+                            <td className="py-2 px-2.5 text-right font-semibold text-rose-700 dark:text-rose-400">
+                              {fmtNum(r.max.pPwmTotal, 3)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">{fmtNum(r.typ.pBypass, 3)}</td>
+                            <td className="py-2 px-2.5 text-right font-semibold text-amber-800 dark:text-amber-300">
+                              {fmtNum(r.max.pBypass, 3)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">{fmtNum(mp.pCond, 3)}</td>
+                            <td className="py-2 px-2.5 text-right">{fmtNum(mp.pSw, 3)}</td>
+                            <td className="py-2 px-2.5 text-right">{fmtNum(mp.pDead, 3)}</td>
+                            <td className="py-2 px-2.5 text-right">
+                              {fmtNum(mp.pRr + mp.pOss + mp.pGateMos, 3)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </section>
 
           {/* 完整公式与分步代入校核区 */}

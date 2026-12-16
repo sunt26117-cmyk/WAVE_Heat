@@ -1,4 +1,5 @@
 import { bridgeLossAudit } from './bridgeLossAudit';
+import { auditSixSwitchCapture } from './sixSwitchLossAudit';
 import { evaluateDevice } from './wccaEngine';
 import {captureSix} from './sixSwitch';
 import { isPmosDevice } from './polarity';
@@ -73,7 +74,35 @@ export function buildWavePacket(
   } : undefined;
   const channels: EvalChannel[] = options.overlay ? ['min', 'typ', 'max'] : [options.channel];
   const runs: WavePacketRun[] = channels.map((ch) => {
-    if (modulation) return captureSix(device, cfg, { ...options, ...modulation, channel: ch });
+    if (modulation) {
+      const sixRun = captureSix(device, cfg, { ...options, ...modulation, channel: ch });
+      if (options.fullElectricalCycle && modulation.electricalHz !== 0) {
+        const modCfg: OperatingConfig = {
+          ...cfg,
+          dynoModulation: {
+            mode: cfg.dynoModulation?.mode ?? 'SVPWM',
+            normalizedDepth: modulation.depth,
+            phaseOffsetDeg: modulation.phase,
+            electricalHz: modulation.electricalHz,
+          },
+        };
+        const wccaCh = evaluateDevice(device, modCfg)[ch];
+        if (wccaCh) {
+          const audited = auditSixSwitchCapture(sixRun.capture, wccaCh, {
+            corner: ch,
+            model: options.model,
+            modulationMode: modCfg.dynoModulation!.mode,
+            depth: modulation.depth,
+            phaseDeg: modulation.phase,
+            electricalHz: modulation.electricalHz,
+            parallelCount: cfg.parallelCount,
+            imbalanceScaled: ch === 'max' && cfg.parallelCount > 1 && cfg.parallelImbalance > 1,
+          });
+          return { ...sixRun, lossAudit: audited.textReport };
+        }
+      }
+      return sixRun;
+    }
     const res = captureMos(device, cfg, { ...options, channel: ch });
     let lossAudit: string | undefined;
     if (cfg.topology === 'HALF_BRIDGE_SYNC') {

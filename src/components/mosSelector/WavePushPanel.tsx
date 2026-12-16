@@ -77,7 +77,9 @@ export function WavePushPanel({
         packet.side === 'LOW_SIDE' ? '低边' : dc || (!three && !packet.side) ? '本管' : '高边';
       const watts = packet.side === 'LOW_SIDE' && lowW !== null ? lowW : highW;
       const detail = packet.options.six
-        ? '三相窗口交叠合计 ' + overlapW.toFixed(4) + ' W · 各位置按单管，不能直接与 WCCA 单管平均值比较'
+        ? selected.lossAudit
+          ? `${selected.channel.toUpperCase()} · 完整电周期六管波形均功已与 WCCA 逐项互校（见下方明细）`
+          : '三相局部窗口交叠合计 ' + overlapW.toFixed(4) + ' W · 局部窗口不能直接与 WCCA 全周期平均值比较'
         : dc
           ? `${selected.channel.toUpperCase()} · ${pmos ? 'PMOS 负极性直通' : '常通直通'} · 导通功耗 ${watts.toFixed(4)} W`
           : `${selected.channel.toUpperCase()} · ${side}端口 ${watts.toFixed(4)} W · ${

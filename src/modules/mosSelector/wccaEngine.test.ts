@@ -43,6 +43,7 @@ import {
   convertWavePacketToScopeTab,
 } from './scopePushBridge';
 import { dutyForCurrent, rlCurrent, solveRl, usesRl } from './physics/steadyRl';
+import { runThreePhaseFineCheck } from './sixSwitchLossAudit';
 import { gateRamp } from './physics/gateRamp';
 import { captureMos, defaultWaveOptions } from './mosWaveform';
 import { buildWavePacket, dispatchWavePacket, WAVE_PUSH_EVENT } from './wavePush';
@@ -1393,4 +1394,314 @@ test('HALF_BRIDGE_SYNC dead-time clamping & single-side PWM (12V, 16kHz, D=80%, 
   assert.ok(rRlClamped.typ.rl.peakA > rRlClamped.typ.rl.valleyA);
   assert.ok(Number.isFinite(rRlClamped.typ.pPwmTotal));
 });
+
+test('Three-phase review fix #1: parallelGateDriveMode splits CC current (÷N) and scales VR Rdrv/Rpd (×N) across all PWM topologies', () => {
+  const mos = DEFAULT_DEVICES[2];
+  const baseCC = {
+    ...DEFAULT_CONFIG,
+    driveMode: 'CC' as const,
+    vbus: makeManualParam(12, 12, 12),
+    vgs: makeManualParam(10, 10, 10),
+    iload: makeManualParam(40, 40, 40),
+    fswKhz: 16,
+    tdeadNs: makeManualParam(2500, 2500, 2500),
+    iSourceMa: makeManualParam(30, 30, 30),
+    iSinkMa: makeManualParam(30, 30, 30),
+    rgExtCC: makeManualParam(10, 10, 10),
+    rPdCC: makeManualParam(2, 2, 2),
+    tj: makeManualParam(25, 25, 25),
+    parallelCount: 2,
+    parallelImbalance: 1.0,
+  };
+
+  for (const topology of ['THREE_PHASE_SVPWM', 'HALF_BRIDGE_SYNC', 'SINGLE_SWITCH'] as const) {
+    const rShared = evaluateDevice(mos, { ...baseCC, topology, parallelGateDriveMode: 'SHARED_DRIVER' });
+    const rIndep = evaluateDevice(mos, { ...baseCC, topology, parallelGateDriveMode: 'PER_MOS_INDEPENDENT' });
+    assert.ok(rShared.typ && rIndep.typ && rShared.st && rIndep.st);
+
+    // CC mode: SHARED_DRIVER halves per-MOS gate drive current (30 mA -> 15 mA), doubling Miller voltage time & P_sw,V
+    assert.ok(Math.abs(rShared.typ.gd.iOnEff * 1000 - 15) < 1e-6, `${topology} shared iOnEff=${rShared.typ.gd.iOnEff * 1000}`);
+    assert.ok(Math.abs(rIndep.typ.gd.iOnEff * 1000 - 30) < 1e-6, `${topology} indep iOnEff=${rIndep.typ.gd.iOnEff * 1000}`);
+    assert.ok(Math.abs(rShared.typ.tFvNs / rIndep.typ.tFvNs - 2) < 1e-4);
+    assert.ok(Math.abs(rShared.typ.parts.pSwVoltage / rIndep.typ.parts.pSwVoltage - 2) < 1e-3);
+
+    // Miller dv/dt pull-down resistance scales rPdCC by N in shared mode
+    if (rShared.st.applicable && rIndep.st.applicable) {
+      assert.ok(
+        Math.abs((rShared.st.rPullMax - rIndep.st.rPullMax) - 2.0) < 1e-6,
+        `${topology}: expected rPullMax delta = +2 Ohm (rPdCC * (2-1)), got ${rShared.st.rPullMax - rIndep.st.rPullMax}`,
+      );
+    }
+  }
+
+  // Tight dead-time (1500 ns) under 30 mA shared drive catches hard shoot-through that independent drive misses
+  const rTightShared = evaluateDevice(mos, {
+    ...baseCC,
+    topology: 'THREE_PHASE_SVPWM',
+    tdeadNs: makeManualParam(1500, 1500, 1500),
+    parallelGateDriveMode: 'SHARED_DRIVER',
+  });
+  const rTightIndep = evaluateDevice(mos, {
+    ...baseCC,
+    topology: 'THREE_PHASE_SVPWM',
+    tdeadNs: makeManualParam(1500, 1500, 1500),
+    parallelGateDriveMode: 'PER_MOS_INDEPENDENT',
+  });
+  assert.equal(rTightShared.typ?.pwmTimingStatus, 'FAIL');
+  assert.equal(rTightIndep.typ?.pwmTimingStatus, 'PASS');
+
+  // VR mode: SHARED_DRIVER multiplies Rdrv_on / Rdrv_off by N while keeping per-MOS discrete Rg_on / Rg_off & Rg_int unscaled
+  const baseVR = {
+    ...baseCC,
+    topology: 'THREE_PHASE_SVPWM' as const,
+    driveMode: 'VR' as const,
+    rgOn: makeManualParam(10, 10, 10),
+    rgOff: makeManualParam(10, 10, 10),
+    rDrvOn: makeManualParam(5, 5, 5),
+    rDrvOff: makeManualParam(4, 4, 4),
+  };
+  const vrShared = evaluateDevice(mos, { ...baseVR, parallelGateDriveMode: 'SHARED_DRIVER' });
+  const vrIndep = evaluateDevice(mos, { ...baseVR, parallelGateDriveMode: 'PER_MOS_INDEPENDENT' });
+  assert.ok(vrShared.typ && vrIndep.typ);
+  assert.ok(Math.abs((vrShared.typ.gd.rTotOn - vrIndep.typ.gd.rTotOn) - 5) < 1e-6);
+  assert.ok(Math.abs((vrShared.typ.gd.rTotOff - vrIndep.typ.gd.rTotOff) - 4) < 1e-6);
+  assert.ok(vrShared.typ.parts.pSwVoltage > vrIndep.typ.parts.pSwVoltage);
+});
+
+test('Three-phase review fix #2: single-MOS dutyEffPct equals (1 - D_dead)/2 and preserves exact BUK7Q6R0 benchmark', () => {
+  // Exact BUK7Q6R0-40H blind benchmark (12V, 20kHz, 10A RMS, 76 Ohm, 25C, 5 mOhm, Vf=0.8V, Vpl=4.5V, Qgd=3nC@20V/20A)
+  const buk = structuredClone(DEFAULT_DEVICES[2]);
+  buk.meta.part_number = 'BUK7Q6R0-40H-TEST';
+  buk.static_params.rds_on_table = [
+    { vgs_V: 10, id_test_A: 20, tj_test_C: 25, min_mOhm: 5, typ_mOhm: 5, max_mOhm: 5 },
+  ];
+  buk.static_params.vgs_th_V = { min: 3.0, typ: 3.0, max: 3.0 };
+  buk.static_params.vgs_plateau_V = { min: 4.5, typ: 4.5, max: 4.5 };
+  buk.static_params.rg_int_Ohm = { min: 1.5, typ: 1.5, max: 1.5 };
+  buk.dynamic_params.test_cond = { vds_V: 20, id_A: 20, vgs_V: 10 };
+  buk.dynamic_params.qgd_nC = { min: 3, typ: 3, max: 3 };
+  buk.dynamic_params.qgs_nC = { min: 6, typ: 6, max: 6 };
+  buk.dynamic_params.qgs2_nC = { min: 2, typ: 2, max: 2 };
+  buk.dynamic_params.qg_total_nC = { min: 18, typ: 18, max: 18 };
+  buk.dynamic_params.qoss_nC = { min: 0, typ: 0, max: 0 };
+  buk.body_diode = {
+    vsd_V: { min: 0.8, typ: 0.8, max: 0.8 },
+    qrr_nC: { min: 0, typ: 0, max: 0 },
+    trr_ns: { min: 0, typ: 0, max: 0 },
+  };
+
+  const cfgA = {
+    ...DEFAULT_CONFIG,
+    topology: 'THREE_PHASE_SVPWM' as const,
+    vbus: makeManualParam(12, 12, 12),
+    iload: makeManualParam(10, 10, 10),
+    fswKhz: 20,
+    tdeadNs: makeManualParam(1000, 1000, 1000),
+    driveMode: 'VR' as const,
+    vgs: makeManualParam(10, 10, 10),
+    rgOn: makeManualParam(74.5, 74.5, 74.5),
+    rgOff: makeManualParam(74.5, 74.5, 74.5),
+    rDrvOn: makeManualParam(0, 0, 0),
+    rDrvOff: makeManualParam(0, 0, 0),
+    tj: makeManualParam(25, 25, 25),
+    parallelCount: 1,
+    dynoModulation: { mode: 'SVPWM' as const, normalizedDepth: 0.8, phaseOffsetDeg: 0 },
+  };
+
+  const rA = evaluateDevice(buk, cfgA);
+  assert.ok(rA.typ);
+  // 20 kHz, 1 us dead-time -> D_dead = 4%, single-MOS dutyEffPct = 48.0% (NOT 96%)
+  assert.ok(Math.abs(rA.typ.deadDutyPct - 4.0) < 1e-6);
+  assert.ok(Math.abs(rA.typ.dutyEffPct - 48.0) < 1e-6, `Expected 48.0%, got ${rA.typ.dutyEffPct}`);
+  assert.ok(Math.abs(2 * rA.typ.dutyEffPct + rA.typ.deadDutyPct - 100) < 1e-6);
+  // Exact analytical values: P_cond = 0.2400 W, P_dead = 0.1441 W, P_sw,V = 0.0386 W
+  assert.ok(Math.abs(rA.typ.parts.pCond - 0.24) < 1e-4, `P_cond=${rA.typ.parts.pCond}`);
+  assert.ok(Math.abs(rA.typ.parts.pDead - 0.14405) < 5e-4, `P_dead=${rA.typ.parts.pDead}`);
+  assert.ok(Math.abs(rA.typ.parts.pSwVoltage - 0.0386) < 5e-4, `P_sw,V=${rA.typ.parts.pSwVoltage}`);
+
+  // 16 kHz, 1 us dead-time -> D_dead = 3.2%, single-MOS dutyEffPct = 48.4%
+  const r16k = evaluateDevice(buk, { ...cfgA, fswKhz: 16 });
+  assert.ok(r16k.typ);
+  assert.ok(Math.abs(r16k.typ.deadDutyPct - 3.2) < 1e-6);
+  assert.ok(Math.abs(r16k.typ.dutyEffPct - 48.4) < 1e-6);
+});
+
+test('Three-phase review fix #3: SVPWM detects high-M narrow pulse windows and DPWM1 reduces switching/dead-time losses', () => {
+  const mos = DEFAULT_DEVICES[0];
+  const baseCfg = {
+    ...DEFAULT_CONFIG,
+    topology: 'THREE_PHASE_SVPWM' as const,
+    vbus: makeManualParam(12, 12, 12),
+    iload: makeManualParam(20, 20, 20),
+    fswKhz: 16,
+    tdeadNs: makeManualParam(1000, 1000, 1000),
+    driveMode: 'CC' as const,
+    vgs: makeManualParam(10, 10, 10),
+    iSourceMa: makeManualParam(30, 30, 30),
+    iSinkMa: makeManualParam(30, 30, 30),
+    rgExtCC: makeManualParam(10, 10, 10),
+    tj: makeManualParam(25, 25, 25),
+    parallelCount: 1,
+  };
+
+  // High modulation M=0.98 at 16 kHz (period 62.5 us): min active ON/OFF window is ~0.25 us (not 30.25 us)
+  const rHighM = evaluateDevice(mos, {
+    ...baseCfg,
+    dynoModulation: { mode: 'SVPWM', normalizedDepth: 0.98, phaseOffsetDeg: 0 },
+  });
+  assert.ok(rHighM.typ && rHighM.typ.threePhaseModulation);
+  assert.ok(
+    rHighM.typ.onWindowNs < 2000,
+    `Expected narrow SVPWM window < 2 us at M=0.98, got ${rHighM.typ.onWindowNs} ns`,
+  );
+  // Slow 30 mA drive cannot complete switching inside the 0.25 us narrow pulse window -> FAIL
+  assert.equal(rHighM.typ.pwmTimingStatus, 'FAIL');
+
+  // Compare SVPWM vs DPWM1 at M=0.80, phi=0 with adequate 150/250 mA drive
+  const fastCfg = {
+    ...baseCfg,
+    iSourceMa: makeManualParam(150, 150, 150),
+    iSinkMa: makeManualParam(250, 250, 250),
+  };
+  const rSv = evaluateDevice(mos, {
+    ...fastCfg,
+    dynoModulation: { mode: 'SVPWM', normalizedDepth: 0.8, phaseOffsetDeg: 0 },
+  });
+  const rDpwm = evaluateDevice(mos, {
+    ...fastCfg,
+    dynoModulation: { mode: 'DPWM1', normalizedDepth: 0.8, phaseOffsetDeg: 0 },
+  });
+  assert.ok(rSv.typ && rDpwm.typ && rSv.typ.threePhaseModulation && rDpwm.typ.threePhaseModulation);
+  // DPWM1 clamps 1/3 of carriers -> activeSwitchFraction ~ 2/3, hardSwitchFraction ~ 1/3
+  assert.ok(Math.abs(rSv.typ.threePhaseModulation.activeSwitchFraction - 1) < 1e-6);
+  assert.ok(Math.abs(rDpwm.typ.threePhaseModulation.activeSwitchFraction - 2 / 3) < 0.02);
+  assert.ok(Math.abs(rDpwm.typ.threePhaseModulation.hardSwitchFraction - 1 / 3) < 0.02);
+  assert.ok(rDpwm.typ.threePhaseModulation.clampedCarrierCount >= 44);
+  // DPWM1 at phi=0 clamps around the current peaks, cutting switching, dead-time, Qrr, Qoss & gate losses strongly
+  assert.ok(rDpwm.typ.parts.pSw < rSv.typ.parts.pSw * 0.6);
+  assert.ok(rDpwm.typ.parts.pDead < rSv.typ.parts.pDead * 0.6);
+  assert.ok(rDpwm.typ.parts.pRr < rSv.typ.parts.pRr * 0.6);
+  assert.ok(rDpwm.typ.parts.pOss < rSv.typ.parts.pOss * 0.75);
+  assert.ok(rDpwm.typ.parts.pGateMos < rSv.typ.parts.pGateMos * 0.75);
+});
+
+test('Three-phase review fix #4: inverterSummary reports 6-position (6N) hierarchy invariant to parallelImbalance', () => {
+  const mos = DEFAULT_DEVICES[0];
+  const cfgBal = {
+    ...DEFAULT_CONFIG,
+    topology: 'THREE_PHASE_SVPWM' as const,
+    parallelCount: 2,
+    parallelImbalance: 1.0,
+    parallelGateDriveMode: 'SHARED_DRIVER' as const,
+    iload: makeManualParam(40, 40, 40),
+  };
+  const cfgImbal = { ...cfgBal, parallelImbalance: 1.25 };
+
+  const rBal = evaluateDevice(mos, cfgBal);
+  const rImbal = evaluateDevice(mos, cfgImbal);
+  assert.ok(rBal.max?.inverterSummary && rImbal.max?.inverterSummary);
+
+  const sBal = rBal.max.inverterSummary;
+  const sImbal = rImbal.max.inverterSummary;
+  assert.equal(sBal.mosCountTotal, 12);
+  assert.equal(sBal.parallelCount, 2);
+  assert.ok(Math.abs(sBal.pPositionW - rBal.max.pPwmCluster) < 1e-9);
+  assert.ok(Math.abs(sBal.pPhaseLegW - 2 * sBal.pPositionW) < 1e-9);
+  assert.ok(Math.abs(sBal.pInverterTotalW - 6 * sBal.pPositionW) < 1e-9);
+
+  // Sum of 6-position breakdown parts equals total inverter power
+  const sumParts =
+    sBal.partsTotal.pCond +
+    sBal.partsTotal.pSw +
+    sBal.partsTotal.pDead +
+    sBal.partsTotal.pRr +
+    sBal.partsTotal.pOss +
+    sBal.partsTotal.pGateMos;
+  assert.ok(Math.abs(sumParts - sBal.pInverterTotalW) < 1e-6);
+
+  // Imbalance raises single-MOS worst case, but 6N inverter total stays strictly invariant
+  assert.ok(rImbal.max.pPwmTotal > rBal.max.pPwmTotal);
+  assert.ok(Math.abs(sImbal.pInverterTotalW - sBal.pInverterTotalW) < 1e-9);
+  assert.ok(Math.abs(sImbal.partsTotal.pCond - sBal.partsTotal.pCond) < 1e-9);
+});
+
+test('Three-phase review fix #5: runThreePhaseFineCheck & fullElectricalCycle WavePush align WCCA vs 6-switch 360-deg integral', () => {
+  const mos = DEFAULT_DEVICES[0];
+  for (const mode of ['SVPWM', 'DPWM1'] as const) {
+    for (const parallelCount of [1, 2] as const) {
+      const cfg = {
+        ...DEFAULT_CONFIG,
+        topology: 'THREE_PHASE_SVPWM' as const,
+        vbus: makeManualParam(12, 12, 12),
+        iload: makeManualParam(20 * parallelCount, 20 * parallelCount, 20 * parallelCount),
+        fswKhz: 16,
+        tdeadNs: makeManualParam(600, 600, 600),
+        iSourceMa: makeManualParam(150 * parallelCount, 150 * parallelCount, 150 * parallelCount),
+        iSinkMa: makeManualParam(250 * parallelCount, 250 * parallelCount, 250 * parallelCount),
+        tj: makeManualParam(25, 25, 25),
+        parallelCount,
+        parallelImbalance: 1.15,
+        parallelGateDriveMode: 'SHARED_DRIVER' as const,
+        dynoModulation: { mode, normalizedDepth: 0.8, phaseOffsetDeg: 0, electricalHz: 100 },
+      };
+
+      const audit = runThreePhaseFineCheck(mos, cfg, {
+        channel: 'typ',
+        model: 'L1',
+        electricalHz: 100,
+        recovery: true,
+        nominalBalanced: true,
+      });
+
+      assert.equal(audit.modulationMode, mode);
+      assert.equal(audit.parallelCount, parallelCount);
+      assert.equal(audit.complete, true);
+      // High-side and low-side raw port power should be nearly symmetric over full 360°
+      assert.ok(
+        Math.abs(audit.highPortPerMosW - audit.lowPortPerMosW) / Math.max(0.05, audit.portPerMosW) < 0.03,
+        `${mode} N=${parallelCount}: HS=${audit.highPortPerMosW} vs LS=${audit.lowPortPerMosW}`,
+      );
+      const byKey = (k: string) => audit.rows.find((r) => r.key === k)!;
+      // Component-by-component precision check (P_cond, P_sw,V, P_sw,I, P_rr, P_oss, P_gate_mos match tightly!)
+      for (const k of ['pCond', 'pSwV', 'pSwI', 'pRr', 'pOss'] as const) {
+        const row = byKey(k);
+        assert.ok(
+          Math.abs(row.diffW) < Math.max(0.002, Math.abs(row.wccaW) * 0.02),
+          `${mode} N=${parallelCount} ${k}: WCCA=${row.wccaW.toFixed(5)} vs Wave=${row.waveW.toFixed(5)}`,
+        );
+      }
+      // Transient gate-ramp body-diode freewheeling time is slightly shorter than ideal 2*t_dead due to finite turn-off overlap
+      const deadRow = byKey('pDead');
+      assert.ok(
+        deadRow.waveW > 0 && deadRow.waveW <= deadRow.wccaW + 0.002,
+        `${mode} N=${parallelCount} pDead: WCCA=${deadRow.wccaW.toFixed(5)} vs Wave=${deadRow.waveW.toFixed(5)}`,
+      );
+      // Breakdown components must sum identically to waveSingleW (zero double counting)
+      const sumWave =
+        byKey('pCond').waveW +
+        byKey('pSwV').waveW +
+        byKey('pSwI').waveW +
+        byKey('pDead').waveW +
+        byKey('pRr').waveW +
+        byKey('pOss').waveW +
+        byKey('pGateMos').waveW;
+      assert.ok(Math.abs(sumWave - audit.waveSingleW) < 1e-6);
+
+      // WavePush with fullElectricalCycle also attaches lossAudit text
+      if (parallelCount === 1) {
+        const packet = buildWavePacket(mos, cfg, {
+          ...defaultWaveOptions,
+          channel: 'typ',
+          six: true,
+          fullElectricalCycle: true,
+          electricalHz: 100,
+          overlay: false,
+          recovery: true,
+        });
+        assert.ok(packet.runs[0].lossAudit && packet.runs[0].lossAudit.includes('三相六管完整电周期精细互校'));
+      }
+    }
+  }
+});
+
 

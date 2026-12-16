@@ -22,13 +22,14 @@ export const CURVE_PALETTE = [
   '#475569',
 ];
 
-type TempLayout = 'dual' | 'overlay' | 'only25' | 'only125';
-type SteadyMode = 'pwm' | 'bypass';
+type TempLayout = 'dual' | 'overlay' | 'only25' | 'only125' | 'custom';
+type SteadyMode = 'pwm' | 'bypass' | 'both';
 
 interface MultiMosCurvePanelProps {
   committedCfg: OperatingConfig;
   draftSweepRange: { start: number; end: number; step: number };
   dualSweep: DualTempSweepResult;
+  customSweep: { currents: number[]; series: SweepSeries[] };
   isDirty: boolean;
   onChangeDraftSweepRange: (range: { start: number; end: number; step: number }) => void;
   onRunCompute: () => void;
@@ -37,7 +38,7 @@ interface MultiMosCurvePanelProps {
 
 function getMetricKey(
   channel: EvalChannel,
-  mode: SteadyMode,
+  mode: 'pwm' | 'bypass',
 ): keyof Omit<SweepSeriesPoint, 'I'> {
   if (mode === 'bypass') {
     return channel === 'min' ? 'bypassMin' : channel === 'typ' ? 'bypassTyp' : 'bypassMax';
@@ -55,7 +56,8 @@ function SingleTempChart({
   refCurrentA,
   hoverIdx,
   onHoverIdx,
-  overlaySeries25,
+  overlaySeries,
+  overlayMetricKey,
 }: {
   title: string;
   subtitle: string;
@@ -66,8 +68,9 @@ function SingleTempChart({
   refCurrentA: number;
   hoverIdx: number | null;
   onHoverIdx: (idx: number | null) => void;
-  /** 若提供，则以虚线叠加 25°C 曲线，实线绘制 125°C 曲线 */
-  overlaySeries25?: SweepSeries[];
+  /** 若提供，则以虚线叠加第二组曲线（25°C 或 100% 直通） */
+  overlaySeries?: SweepSeries[];
+  overlayMetricKey?: keyof Omit<SweepSeriesPoint, 'I'>;
 }) {
   const W = 540;
   const H = 264;
@@ -83,11 +86,11 @@ function SingleTempChart({
   const sx = (x: number) => padL + ((x - minX) / (maxX - minX)) * plotW;
   const sy = (y: number) => padT + plotH - (Math.min(Math.max(0, y), maxY) / maxY) * plotH;
 
-  const buildPath = (pts: SweepSeriesPoint[]) => {
+  const buildPath = (pts: SweepSeriesPoint[], key: keyof Omit<SweepSeriesPoint, 'I'> = metricKey) => {
     const segs: string[] = [];
     let needMove = true;
     pts.forEach((p) => {
-      const val = p[metricKey];
+      const val = p[key];
       if (!Number.isFinite(val)) {
         needMove = true;
         return;
@@ -209,14 +212,14 @@ function SingleTempChart({
             </g>
           )}
 
-          {/* 同图叠加时的 25°C 虚线 */}
-          {overlaySeries25 &&
-            overlaySeries25.map((s, idx) => {
+          {/* 叠加虚线（25°C 或 100% 直通） */}
+          {overlaySeries &&
+            overlaySeries.map((s, idx) => {
               const col = CURVE_PALETTE[idx % CURVE_PALETTE.length];
               return (
                 <path
-                  key={`ov25_${s.part}_${idx}`}
-                  d={buildPath(s.pts)}
+                  key={`ov_${s.part}_${idx}`}
+                  d={buildPath(s.pts, overlayMetricKey ?? metricKey)}
                   fill="none"
                   stroke={col}
                   strokeWidth={1.6}
@@ -299,13 +302,13 @@ function SingleTempChart({
                   />
                 );
               })}
-              {overlaySeries25 &&
-                overlaySeries25.map((s, idx) => {
-                  const v = s.pts[hoverIdx]?.[metricKey];
+              {overlaySeries &&
+                overlaySeries.map((s, idx) => {
+                  const v = s.pts[hoverIdx]?.[overlayMetricKey ?? metricKey];
                   if (!Number.isFinite(v)) return null;
                   return (
                     <circle
-                      key={`hv25_${idx}`}
+                      key={`hv_ov_${idx}`}
                       cx={sx(hoveredI)}
                       cy={sy(v)}
                       r={3.2}
@@ -337,6 +340,7 @@ export function MultiMosCurvePanel({
   committedCfg,
   draftSweepRange,
   dualSweep,
+  customSweep,
   isDirty,
   onChangeDraftSweepRange,
   onRunCompute,
@@ -351,27 +355,45 @@ export function MultiMosCurvePanel({
   const [showDataTable, setShowDataTable] = useState(false);
 
   const isStaticTopo = committedCfg.topology === 'STATIC_SWITCH';
-  const effectiveSteadyMode: SteadyMode = isStaticTopo ? 'bypass' : steadyMode;
-  const metricKey = getMetricKey(channel, effectiveSteadyMode);
+  // 在 25°C+125°C 同图叠加时虚线已用于 25°C，避免与直通虚线混淆
+  const effectiveSteadyMode: SteadyMode = isStaticTopo
+    ? 'bypass'
+    : tempLayout === 'overlay' && steadyMode === 'both'
+      ? 'pwm'
+      : steadyMode;
+  const pwmKey = getMetricKey(channel, 'pwm');
+  const bypassKey = getMetricKey(channel, 'bypass');
+  const metricKey = effectiveSteadyMode === 'bypass' ? bypassKey : pwmKey;
+  const overlayBypass = effectiveSteadyMode === 'both';
+
   const { currents, series25, series125 } = dualSweep;
+  const seriesCustom = customSweep.series;
+  const legendSeries = tempLayout === 'custom' ? seriesCustom : series25;
 
   // 共享 Y 轴上限（确保 25°C 与 125°C 同标尺直觉对比温升带来的功耗放大）
   const sharedMaxY = useMemo(() => {
     let m = 0.5;
     const pool =
-      tempLayout === 'only25'
-        ? series25
-        : tempLayout === 'only125'
-          ? series125
-          : [...series25, ...series125];
+      tempLayout === 'custom'
+        ? seriesCustom
+        : tempLayout === 'only25'
+          ? series25
+          : tempLayout === 'only125'
+            ? series125
+            : [...series25, ...series125];
+    const keys: (keyof Omit<SweepSeriesPoint, 'I'>)[] = overlayBypass
+      ? [pwmKey, bypassKey]
+      : [metricKey];
     for (const s of pool) {
       for (const p of s.pts) {
-        const v = p[metricKey];
-        if (Number.isFinite(v) && v > m) m = v;
+        for (const k of keys) {
+          const v = p[k];
+          if (Number.isFinite(v) && v > m) m = v;
+        }
       }
     }
     return m * 1.12;
-  }, [series25, series125, metricKey, tempLayout]);
+  }, [series25, series125, seriesCustom, metricKey, pwmKey, bypassKey, overlayBypass, tempLayout]);
 
   const refCurrentA = usesRl(committedCfg)
     ? NaN
@@ -381,22 +403,39 @@ export function MultiMosCurvePanel({
         ? committedCfg.iload.typ
         : committedCfg.iload.max;
 
-  const crossovers125 = useMemo(() => {
+  const crossoverTargetSeries = tempLayout === 'custom' ? seriesCustom : tempLayout === 'only25' ? series25 : series125;
+  const crossoverTargetLabel =
+    tempLayout === 'custom'
+      ? `设定 Tj(${committedCfg.tj.min}/${committedCfg.tj.typ}/${committedCfg.tj.max}°C)`
+      : tempLayout === 'only25'
+        ? '25°C'
+        : '125°C';
+
+  const crossovers = useMemo(() => {
     const found: { pair: string; currentA: number }[] = [];
-    for (let i = 0; i < series125.length; i++) {
-      for (let j = i + 1; j < series125.length; j++) {
-        const c = findCrossoverCurrent(series125[i], series125[j], metricKey);
+    for (let i = 0; i < crossoverTargetSeries.length; i++) {
+      for (let j = i + 1; j < crossoverTargetSeries.length; j++) {
+        const c = findCrossoverCurrent(crossoverTargetSeries[i], crossoverTargetSeries[j], metricKey);
         if (c !== null) {
-          found.push({ pair: `${series125[i].part} vs ${series125[j].part}`, currentA: c });
+          found.push({
+            pair: `${crossoverTargetSeries[i].part} vs ${crossoverTargetSeries[j].part}`,
+            currentA: c,
+          });
         }
       }
     }
     return found.slice(0, 3);
-  }, [series125, metricKey]);
+  }, [crossoverTargetSeries, metricKey]);
 
   const channelLabel =
     channel === 'min' ? 'Min 最小' : channel === 'typ' ? 'Typ 典型' : 'Max 最劣 (WCCA)';
-  const modeLabel = effectiveSteadyMode === 'bypass' ? '100% 直通' : 'PWM 稳态';
+  const modeLabel =
+    effectiveSteadyMode === 'bypass'
+      ? '100% 直通'
+      : effectiveSteadyMode === 'both'
+        ? 'PWM + 直通叠加'
+        : 'PWM 稳态';
+  const customTjSubtitle = `Tj=${committedCfg.tj.min}/${committedCfg.tj.typ}/${committedCfg.tj.max}°C`;
   const hoveredI = hoverIdx !== null && hoverIdx < currents.length ? currents[hoverIdx] : null;
 
   return (
@@ -405,11 +444,13 @@ export function MultiMosCurvePanel({
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line pb-2.5">
         <div>
           <h2 className="text-sm font-semibold text-fg">
-            多管电流 - 稳态功耗折线图对比（Tj = 25°C &amp; 125°C）
+            {tempLayout === 'custom'
+              ? `多管电流 - 稳态功耗折线图对比（左侧设定 ${customTjSubtitle}）`
+              : '多管电流 - 稳态功耗折线图对比（Tj = 25°C & 125°C / 设定 Tj）'}
           </h2>
           <p className="text-[11.5px] text-fg-muted mt-0.5 font-mono tabular-nums">
             {usesRl(committedCfg) && 'RL · 按平均电流反算占空比，不可达处留空。'}
-            当前已计算区间：{currents[0] ?? 0}A ~ {currents[currents.length - 1] ?? 0}A（共 {currents.length} 点 · {series25.length} 颗器件）
+            当前已计算区间：{currents[0] ?? 0}A ~ {currents[currents.length - 1] ?? 0}A（共 {currents.length} 点 · {legendSeries.length} 颗器件）
           </p>
         </div>
 
@@ -544,7 +585,7 @@ export function MultiMosCurvePanel({
 
           <div
             role="group"
-            aria-label="25°C 与 125°C 视图切换"
+            aria-label="结温视图切换"
             className="flex flex-wrap items-center p-0.5 bg-well rounded-md border border-line max-w-full"
           >
             {(
@@ -553,6 +594,7 @@ export function MultiMosCurvePanel({
                 ['overlay', '25°C + 125°C 同图'],
                 ['only25', '仅 25°C'],
                 ['only125', '仅 125°C'],
+                ['custom', '设定 Tj'],
               ] as const
             ).map(([k, label]) => (
               <button
@@ -560,6 +602,7 @@ export function MultiMosCurvePanel({
                 type="button"
                 aria-pressed={tempLayout === k}
                 onClick={() => setTempLayout(k)}
+                title={k === 'custom' ? `按左侧自定义结温 ${customTjSubtitle} 扫描` : undefined}
                 className={`px-2 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
                   tempLayout === k
                     ? 'bg-elevated text-fg shadow-xs font-semibold'
@@ -581,22 +624,30 @@ export function MultiMosCurvePanel({
                 [
                   ['pwm', 'PWM 稳态'],
                   ['bypass', '100% 直通'],
+                  ['both', 'PWM + 直通叠加'],
                 ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  aria-pressed={effectiveSteadyMode === k}
-                  onClick={() => setSteadyMode(k)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
-                    effectiveSteadyMode === k
-                      ? 'bg-elevated text-fg shadow-xs font-semibold'
-                      : 'text-fg-secondary hover:text-fg'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+              ).map(([k, label]) => {
+                const disabled = k === 'both' && tempLayout === 'overlay';
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    disabled={disabled}
+                    aria-pressed={effectiveSteadyMode === k}
+                    title={disabled ? '25°C+125°C 同图模式下请切到双图/单温/设定 Tj 视图使用叠加' : undefined}
+                    onClick={() => setSteadyMode(k)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap ${
+                      disabled
+                        ? 'opacity-40 cursor-not-allowed text-fg-muted'
+                        : effectiveSteadyMode === k
+                          ? 'bg-elevated text-fg shadow-xs font-semibold cursor-pointer'
+                          : 'text-fg-secondary hover:text-fg cursor-pointer'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -604,7 +655,7 @@ export function MultiMosCurvePanel({
 
       {/* 公共图例 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-        {series25.map((s, idx) => (
+        {legendSeries.map((s, idx) => (
           <span key={s.part + idx} className="inline-flex items-center gap-1.5 font-mono text-fg">
             <span
               className="w-3.5 h-1 rounded-xs inline-block"
@@ -619,10 +670,15 @@ export function MultiMosCurvePanel({
             实线 = 125°C · 虚线 = 25°C
           </span>
         )}
+        {overlayBypass && (
+          <span className="text-[11px] text-fg-muted ml-auto">
+            实线 = PWM 稳态 · 虚线 = 100% 直通
+          </span>
+        )}
       </div>
 
       {/* 折线图主画布 */}
-      {series25.length === 0 ? (
+      {legendSeries.length === 0 ? (
         <div className="py-10 text-center text-xs text-fg-muted border border-dashed border-line-strong rounded-md">
           请在上方勾选至少 1 颗 MOSFET 后点击“开始计算”。
         </div>
@@ -634,6 +690,8 @@ export function MultiMosCurvePanel({
             currents={currents}
             series={series25}
             metricKey={metricKey}
+            overlaySeries={overlayBypass ? series25 : undefined}
+            overlayMetricKey={overlayBypass ? bypassKey : undefined}
             maxY={sharedMaxY}
             refCurrentA={refCurrentA}
             hoverIdx={hoverIdx}
@@ -645,6 +703,8 @@ export function MultiMosCurvePanel({
             currents={currents}
             series={series125}
             metricKey={metricKey}
+            overlaySeries={overlayBypass ? series125 : undefined}
+            overlayMetricKey={overlayBypass ? bypassKey : undefined}
             maxY={sharedMaxY}
             refCurrentA={refCurrentA}
             hoverIdx={hoverIdx}
@@ -657,7 +717,8 @@ export function MultiMosCurvePanel({
           subtitle={`${channelLabel} · ${modeLabel}`}
           currents={currents}
           series={series125}
-          overlaySeries25={series25}
+          overlaySeries={series25}
+          overlayMetricKey={metricKey}
           metricKey={metricKey}
           maxY={sharedMaxY}
           refCurrentA={refCurrentA}
@@ -671,6 +732,22 @@ export function MultiMosCurvePanel({
           currents={currents}
           series={series25}
           metricKey={metricKey}
+          overlaySeries={overlayBypass ? series25 : undefined}
+          overlayMetricKey={overlayBypass ? bypassKey : undefined}
+          maxY={sharedMaxY}
+          refCurrentA={refCurrentA}
+          hoverIdx={hoverIdx}
+          onHoverIdx={setHoverIdx}
+        />
+      ) : tempLayout === 'only125' ? (
+        <SingleTempChart
+          title="Tj = 125°C 电流 - 功耗折线图"
+          subtitle={`${channelLabel} · ${modeLabel}`}
+          currents={currents}
+          series={series125}
+          metricKey={metricKey}
+          overlaySeries={overlayBypass ? series125 : undefined}
+          overlayMetricKey={overlayBypass ? bypassKey : undefined}
           maxY={sharedMaxY}
           refCurrentA={refCurrentA}
           hoverIdx={hoverIdx}
@@ -678,11 +755,13 @@ export function MultiMosCurvePanel({
         />
       ) : (
         <SingleTempChart
-          title="Tj = 125°C 电流 - 功耗折线图"
+          title={`设定工作结温电流 - 功耗折线图（${customTjSubtitle}）`}
           subtitle={`${channelLabel} · ${modeLabel}`}
           currents={currents}
-          series={series125}
+          series={seriesCustom}
           metricKey={metricKey}
+          overlaySeries={overlayBypass ? seriesCustom : undefined}
+          overlayMetricKey={overlayBypass ? bypassKey : undefined}
           maxY={sharedMaxY}
           refCurrentA={refCurrentA}
           hoverIdx={hoverIdx}
@@ -690,42 +769,61 @@ export function MultiMosCurvePanel({
         />
       )}
 
-      {/* 悬停精确读数条 / 125°C 交叉点提示 + 明细表开关 */}
+      {/* 悬停精确读数条 / 交叉点提示 + 明细表开关 */}
       {hoveredI !== null && hoverIdx !== null ? (
         <div className="bg-panel border border-line rounded-md px-3 py-2 text-xs font-mono tabular-nums flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="font-semibold text-fg">
             I = {hoveredI} A ({channelLabel})
           </span>
-          {series25.map((s25, idx) => {
-            const s125 = series125[idx];
-            const v25 = s25.pts[hoverIdx]?.[metricKey];
-            const v125 = s125?.pts[hoverIdx]?.[metricKey];
-            const col = CURVE_PALETTE[idx % CURVE_PALETTE.length];
-            return (
-              <span key={s25.part + idx} className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs inline-block" style={{ backgroundColor: col }} />
-                <span className="font-semibold text-fg">{s25.part}:</span>
-                <span className="text-fg-secondary">25°C {fmtNum(v25, 2)}W</span>
-                <span className="text-fg-muted">/</span>
-                <span className="text-rose-700 dark:text-rose-400 font-semibold">125°C {fmtNum(v125, 2)}W</span>
-              </span>
-            );
-          })}
+          {tempLayout === 'custom'
+            ? seriesCustom.map((s, idx) => {
+                const vPwm = s.pts[hoverIdx]?.[pwmKey];
+                const vByp = s.pts[hoverIdx]?.[bypassKey];
+                const col = CURVE_PALETTE[idx % CURVE_PALETTE.length];
+                return (
+                  <span key={s.part + idx} className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs inline-block" style={{ backgroundColor: col }} />
+                    <span className="font-semibold text-fg">{s.part}:</span>
+                    <span className="text-rose-700 dark:text-rose-400 font-semibold">PWM {fmtNum(vPwm, 2)}W</span>
+                    <span className="text-fg-muted">/</span>
+                    <span className="text-fg-secondary">直通 {fmtNum(vByp, 2)}W</span>
+                  </span>
+                );
+              })
+            : series25.map((s25, idx) => {
+                const s125 = series125[idx];
+                const v25 = s25.pts[hoverIdx]?.[metricKey];
+                const v125 = s125?.pts[hoverIdx]?.[metricKey];
+                const col = CURVE_PALETTE[idx % CURVE_PALETTE.length];
+                return (
+                  <span key={s25.part + idx} className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs inline-block" style={{ backgroundColor: col }} />
+                    <span className="font-semibold text-fg">{s25.part}:</span>
+                    <span className="text-fg-secondary">25°C {fmtNum(v25, 2)}W</span>
+                    <span className="text-fg-muted">/</span>
+                    <span className="text-rose-700 dark:text-rose-400 font-semibold">125°C {fmtNum(v125, 2)}W</span>
+                  </span>
+                );
+              })}
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted">
           <div>
-            {crossovers125.length > 0 ? (
+            {crossovers.length > 0 ? (
               <span className="font-mono tabular-nums text-fg-secondary">
-                125°C 曲线交叉点：
-                {crossovers125.map((c, i) => (
+                {crossoverTargetLabel} 曲线交叉点：
+                {crossovers.map((c, i) => (
                   <span key={i} className="ml-2">
                     {c.pair} ≈ <strong className="text-fg">{c.currentA.toFixed(1)}A</strong>
                   </span>
                 ))}
               </span>
             ) : (
-              <span>移动鼠标至折线图区，可同步读取各器件在 25°C 与 125°C 下的精确功耗</span>
+              <span>
+                {tempLayout === 'custom'
+                  ? `移动鼠标至折线图区，可读取各器件在设定 ${customTjSubtitle} 下的 PWM 与直通功耗`
+                  : '移动鼠标至折线图区，可同步读取各器件在 25°C 与 125°C 下的精确功耗'}
+              </span>
             )}
           </div>
 
@@ -747,8 +845,8 @@ export function MultiMosCurvePanel({
         </div>
       )}
 
-      {/* 可折叠多管 25°C / 125°C P-I 明细数值表（紧凑布局 + 冻结首列） */}
-      {showDataTable && series25.length > 0 && (
+      {/* 可折叠多管 P-I 明细数值表（紧凑布局 + 冻结首列） */}
+      {showDataTable && legendSeries.length > 0 && (
         <div className="border border-line rounded-md overflow-hidden">
           <div className="overflow-x-auto max-h-[300px] overflow-y-auto">
             <table className="w-full border-collapse text-[11px]">
@@ -757,18 +855,37 @@ export function MultiMosCurvePanel({
                   <th className="sticky left-0 z-20 bg-panel py-1.5 px-2.5 text-left font-semibold whitespace-nowrap border-r border-line">
                     I (A)
                   </th>
-                  {series25.map((s) => (
-                    <th key={`h25_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
-                      <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
-                      <div className="text-[10px] font-normal text-fg-muted">25°C {channel.toUpperCase()}(W)</div>
-                    </th>
-                  ))}
-                  {series125.map((s) => (
-                    <th key={`h125_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
-                      <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
-                      <div className="text-[10px] font-normal text-rose-500 dark:text-rose-400">125°C {channel.toUpperCase()}(W)</div>
-                    </th>
-                  ))}
+                  {tempLayout === 'custom' ? (
+                    <>
+                      {seriesCustom.map((s) => (
+                        <th key={`hc_pwm_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
+                          <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
+                          <div className="text-[10px] font-normal text-fg-muted">设定Tj PWM {channel.toUpperCase()}(W)</div>
+                        </th>
+                      ))}
+                      {seriesCustom.map((s) => (
+                        <th key={`hc_byp_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
+                          <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
+                          <div className="text-[10px] font-normal text-amber-600 dark:text-amber-400">设定Tj 直通 {channel.toUpperCase()}(W)</div>
+                        </th>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      {series25.map((s) => (
+                        <th key={`h25_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
+                          <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
+                          <div className="text-[10px] font-normal text-fg-muted">25°C {channel.toUpperCase()}(W)</div>
+                        </th>
+                      ))}
+                      {series125.map((s) => (
+                        <th key={`h125_${s.part}`} className="py-1.5 px-1.5 text-right font-semibold whitespace-nowrap font-mono">
+                          <div className="truncate max-w-[104px] ml-auto" title={s.part}>{s.part}</div>
+                          <div className="text-[10px] font-normal text-rose-500 dark:text-rose-400">125°C {channel.toUpperCase()}(W)</div>
+                        </th>
+                      ))}
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-line font-mono tabular-nums">
@@ -777,16 +894,33 @@ export function MultiMosCurvePanel({
                     <td className="sticky left-0 bg-elevated py-1.5 px-2.5 font-semibold text-fg border-r border-line">
                       {I}
                     </td>
-                    {series25.map((s) => (
-                      <td key={`c25_${s.part}_${I}`} className="py-1.5 px-1.5 text-right text-fg-secondary">
-                        {fmtNum(s.pts[rowIdx]?.[metricKey], 3)}
-                      </td>
-                    ))}
-                    {series125.map((s) => (
-                      <td key={`c125_${s.part}_${I}`} className="py-1.5 px-1.5 text-right font-semibold text-rose-700 dark:text-rose-400">
-                        {fmtNum(s.pts[rowIdx]?.[metricKey], 3)}
-                      </td>
-                    ))}
+                    {tempLayout === 'custom' ? (
+                      <>
+                        {seriesCustom.map((s) => (
+                          <td key={`cc_pwm_${s.part}_${I}`} className="py-1.5 px-1.5 text-right font-semibold text-fg">
+                            {fmtNum(s.pts[rowIdx]?.[pwmKey], 3)}
+                          </td>
+                        ))}
+                        {seriesCustom.map((s) => (
+                          <td key={`cc_byp_${s.part}_${I}`} className="py-1.5 px-1.5 text-right text-fg-secondary">
+                            {fmtNum(s.pts[rowIdx]?.[bypassKey], 3)}
+                          </td>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        {series25.map((s) => (
+                          <td key={`c25_${s.part}_${I}`} className="py-1.5 px-1.5 text-right text-fg-secondary">
+                            {fmtNum(s.pts[rowIdx]?.[metricKey], 3)}
+                          </td>
+                        ))}
+                        {series125.map((s) => (
+                          <td key={`c125_${s.part}_${I}`} className="py-1.5 px-1.5 text-right font-semibold text-rose-700 dark:text-rose-400">
+                            {fmtNum(s.pts[rowIdx]?.[metricKey], 3)}
+                          </td>
+                        ))}
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>

@@ -451,7 +451,9 @@ export function solveSinglePoint(
       confirmedIqA !== undefined && Math.abs(candidate - confirmedIqA) <= 1e-8 * (1 + Math.abs(candidate)));
     iqBranchConfirmed = selected !== undefined;
     const preview = powerRoots[0];
-    needsIqConfirmation = iqCandidatesA.length > 1 || (feasible.length > 0 && !feasible.includes(preview));
+    needsIqConfirmation =
+      !iqBranchConfirmed &&
+      (iqCandidatesA.length > 1 || (feasible.length > 0 && !feasible.includes(preview)));
     iqA = selected ?? preview ?? Number.NaN;
   }
 

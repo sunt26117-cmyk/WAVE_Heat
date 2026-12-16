@@ -301,10 +301,12 @@ def solve_single_point(
         iq_candidates = feasible or power_roots
         if iq_candidates:
             preview = power_roots[0]
-            needs_iq_confirmation = len(iq_candidates) > 1 or (bool(feasible) and preview not in feasible)
             iq = next((candidate for candidate in iq_candidates if confirmed_iq_a is not None
                        and abs(candidate - confirmed_iq_a) <= 1e-8 * (1 + abs(candidate))), None)
             iq_branch_confirmed = iq is not None
+            needs_iq_confirmation = not iq_branch_confirmed and (
+                len(iq_candidates) > 1 or (bool(feasible) and preview not in feasible)
+            )
             if iq is None:
                 iq = preview
 

@@ -799,6 +799,9 @@ export const FocDynoLabApp: React.FC<FocDynoLabAppProps> = ({
           <div className={activeTab === 'tab2' ? '' : 'hidden'} aria-hidden={activeTab !== 'tab2'}>
             <Tab2RuntimeEst
               params={params}
+              report={hasDynoData ? calibReport : null}
+              stale={calibStale}
+              reportKey={calibInputFingerprint}
               logRows={logRows}
               logFileName={logFileName}
               activeScopeTab={activeScopeTab}

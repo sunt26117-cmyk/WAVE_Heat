@@ -12,7 +12,7 @@ import {
 } from './filter';
 
 test('LTspice 25 A export preserves filter continuity at adaptive steps in both import modes', () => {
-  const asset = new URL('../../public/assets/aistudio/2us_30mA_HBridge_25A_93e583f1.txt', import.meta.url);
+  const asset = new URL('../../tests/fixtures/2us_30mA_HBridge_25A_93e583f1.txt', import.meta.url);
   const text = readFileSync(asset, 'utf8');
   const preview = previewCsv(text);
   for (const resample of [false, true]) {

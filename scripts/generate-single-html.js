@@ -123,22 +123,21 @@ html = html.replace(/<\/body>/i, () => `<script type="module">\n${safeJs}\n</scr
 const outputPath = path.join(distDir, 'waveform-viewer-standalone.html');
 fs.writeFileSync(outputPath, html, 'utf-8');
 
+const offlinePayload = JSON.stringify({ html });
+// Write fresh offline JSON directly into dist/ so production builds never serve a stale copy from public/
+const distJsonPath = path.join(distDir, 'waveform-viewer-offline.json');
+fs.writeFileSync(distJsonPath, offlinePayload, 'utf-8');
+
 const publicDir = path.resolve('public');
 if (!fs.existsSync(publicDir)) {
   fs.mkdirSync(publicDir, { recursive: true });
 }
-const publicOutputPath = path.join(publicDir, 'waveform-viewer-standalone.html');
-fs.writeFileSync(publicOutputPath, html, 'utf-8');
-
-// JSON-wrapped copy is served as application/json so reverse proxies cannot inject HTML/scripts into downloaded offline HTML
+// Keep a single dev-server copy in public/ (gitignored) so offline HTML download works in vite dev too
 const publicJsonPath = path.join(publicDir, 'waveform-viewer-offline.json');
-fs.writeFileSync(publicJsonPath, JSON.stringify({ html }), 'utf-8');
-
-const rootOutputPath = path.resolve('waveform-viewer-pro.html');
-fs.writeFileSync(rootOutputPath, html, 'utf-8');
+fs.writeFileSync(publicJsonPath, offlinePayload, 'utf-8');
 
 const entrySizeKb = (fs.statSync(resolvedEntries[0]).size / 1024).toFixed(1);
 const standaloneSizeKb = (fs.statSync(outputPath).size / 1024).toFixed(1);
 console.log(
-  `Successfully generated standalone HTML (${bundledChunkCount} JS chunk(s), ${cssChunks.length} CSS file(s) inlined; web entry ${entrySizeKb} KB, standalone ${standaloneSizeKb} KB): ${outputPath}, ${publicOutputPath}, ${publicJsonPath}, and ${rootOutputPath}`
+  `Successfully generated standalone HTML (${bundledChunkCount} JS chunk(s), ${cssChunks.length} CSS file(s) inlined; web entry ${entrySizeKb} KB, standalone ${standaloneSizeKb} KB): ${outputPath}, ${distJsonPath}, and ${publicJsonPath}`
 );

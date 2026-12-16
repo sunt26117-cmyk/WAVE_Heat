@@ -93,11 +93,18 @@ function makeMockTab(channels: WaveformChannel[]): TabState {
   } as unknown as TabState;
 }
 
-function loadRealFocFixture(): WaveformChannel[] {
-  const fixturePath = path.resolve(
-    process.cwd(),
-    'public/assets/aistudio/PSIM_FOC_IDSimu_1_31d72244.txt'
-  );
+function findRealFocFixturePath(): string | null {
+  for (const rel of [
+    'tests/fixtures/PSIM_FOC_IDSimu_1_31d72244.txt',
+    'public/assets/aistudio/PSIM_FOC_IDSimu_1_31d72244.txt',
+  ]) {
+    const candidate = path.resolve(process.cwd(), rel);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function loadRealFocFixture(fixturePath: string): WaveformChannel[] {
   const raw = fs.readFileSync(fixturePath, 'utf8');
   const lines = raw.trim().split(/\r?\n/);
   const headers = lines[0].trim().split(/\s+/);
@@ -195,8 +202,13 @@ test('syncSameUnitChannelsScale & performAutoSet fit union of same-unit channels
   }
 });
 
-test('Real PSIM FOC fixture: DPT auto-scoping, variable pulse duty, paired pulse inspector & single-temp Rds(on)', () => {
-  const channels = loadRealFocFixture();
+test('Real PSIM FOC fixture: DPT auto-scoping, variable pulse duty, paired pulse inspector & single-temp Rds(on)', (t) => {
+  const fixturePath = findRealFocFixturePath();
+  if (!fixturePath) {
+    t.skip('Optional local PSIM FOC fixture not present in tests/fixtures/');
+    return;
+  }
+  const channels = loadRealFocFixture(fixturePath);
   const findId = (exact: string) => channels.find((c) => c.name === exact)?.id ?? '';
   const map = {
     ...autoMatchGlobalChannelMap(channels),

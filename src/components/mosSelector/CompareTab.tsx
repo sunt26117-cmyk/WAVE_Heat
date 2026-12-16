@@ -2,7 +2,7 @@ import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { formatSignedRating, isPmosDevice, resolveEffectiveVgsBounds } from '../../modules/mosSelector/polarity';
 import { useMemo, useState } from 'react';
 import { ArrowUpDown, ExternalLink } from 'lucide-react';
-import type { DualTempSweepResult, MosfetDevice, OperatingConfig } from '../../modules/mosSelector/types';
+import type { DualTempSweepResult, MosfetDevice, OperatingConfig, SweepSeries } from '../../modules/mosSelector/types';
 import { evaluateDevice, findCrossoverCurrent, runSweepForDevices } from '../../modules/mosSelector/wccaEngine';
 import { fmtNum, VerdictText } from './StatusText';
 import { MultiMosCurvePanel } from './MultiMosCurvePanel';
@@ -15,6 +15,7 @@ interface CompareTabProps {
   committedCfg: OperatingConfig;
   draftSweepRange: { start: number; end: number; step: number };
   dualSweep: DualTempSweepResult;
+  customSweep: { currents: number[]; series: SweepSeries[] };
   isDirty: boolean;
   onToggleCompare: (idx: number) => void;
   onChangeDraftSweepRange: (range: { start: number; end: number; step: number }) => void;
@@ -50,6 +51,7 @@ export function CompareTab({
   committedCfg,
   draftSweepRange,
   dualSweep,
+  customSweep,
   isDirty,
   onToggleCompare,
   onChangeDraftSweepRange,
@@ -317,11 +319,12 @@ export function CompareTab({
         </div>
       )}
 
-      {/* 多管 25°C & 125°C 电流-稳态功耗折线图面板 */}
+      {/* 多管 25°C / 125°C / 设定 Tj 电流-稳态功耗折线图面板 */}
       <MultiMosCurvePanel
         committedCfg={committedCfg}
         draftSweepRange={draftSweepRange}
         dualSweep={dualSweep}
+        customSweep={customSweep}
         isDirty={isDirty}
         onChangeDraftSweepRange={onChangeDraftSweepRange}
         onRunCompute={onRunCompute}
@@ -403,7 +406,7 @@ export function CompareTab({
                     : '扫描区间内无交叉点'}
                 </div>
                 <div className="mt-1 text-[11.5px] text-fg-muted">
-                  可在“电流扫描曲线”查看完整负载段功耗对比
+                  可在上方多管 P-I 曲线面板切换温度与模式查看完整负载段对比
                 </div>
               </>
             )}

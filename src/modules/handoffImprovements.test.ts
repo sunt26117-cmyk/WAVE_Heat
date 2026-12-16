@@ -308,7 +308,7 @@ test('CSV import honors pre-import edited channel name and unit in both raw and 
 });
 
 test('LTspice long expression file parses and preserves edited name/unit', () => {
-  const samplePath = path.resolve('public/assets/aistudio/2us_30mA_HBridge_25A_93e583f1.txt');
+  const samplePath = path.resolve('tests/fixtures/2us_30mA_HBridge_25A_93e583f1.txt');
   if (!fs.existsSync(samplePath)) return;
   const text = fs.readFileSync(samplePath, 'utf8');
   const preview = previewCsv(text);

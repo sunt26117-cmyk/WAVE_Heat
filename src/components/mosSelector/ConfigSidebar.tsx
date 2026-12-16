@@ -377,16 +377,62 @@ export function ConfigSidebar({
         </div>
 
         {cfg.parallelCount > 1 && (
-          <ScalarField
-            id="cfg_parallelImbalance"
-            label="并联均流不平衡系数（Max WCCA）"
-            unit="×"
-            step={0.05}
-            min={1}
-            max={1.5}
-            value={cfg.parallelImbalance}
-            onChange={(v) => onChange({ parallelImbalance: Math.max(1, v) })}
-          />
+          <div className="space-y-2.5">
+            <ScalarField
+              id="cfg_parallelImbalance"
+              label="并联均流不平衡系数（Max WCCA）"
+              unit="×"
+              step={0.05}
+              min={1}
+              max={1.5}
+              value={cfg.parallelImbalance}
+              onChange={(v) => onChange({ parallelImbalance: Math.max(1, v) })}
+            />
+            {!isStatic && (
+              <div className="space-y-1">
+                <div className="text-[11.5px] font-medium text-fg-secondary">
+                  并联 Gate 驱动定义（影响全部 PWM 拓扑）
+                </div>
+                <div
+                  role="group"
+                  aria-label="并联 Gate 驱动定义"
+                  className="grid grid-cols-2 gap-1 p-0.5 bg-well rounded-md border border-line"
+                >
+                  {(
+                    [
+                      ['SHARED_DRIVER', '共用驱动总输出'],
+                      ['PER_MOS_INDEPENDENT', '每颗独立驱动'],
+                    ] as const
+                  ).map(([mode, label]) => {
+                    const active = (cfg.parallelGateDriveMode ?? 'SHARED_DRIVER') === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        id={`btn_parallel_gate_${mode.toLowerCase()}`}
+                        aria-pressed={active}
+                        onClick={() => onChange({ parallelGateDriveMode: mode })}
+                        className={`px-2 py-1 text-[11px] font-medium rounded-sm transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-elevated text-fg font-semibold border border-line-strong'
+                            : 'text-fg-secondary hover:text-fg border border-transparent'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[10.5px] text-fg-muted leading-snug">
+                  {(cfg.parallelGateDriveMode ?? 'SHARED_DRIVER') === 'SHARED_DRIVER'
+                    ? cfg.driveMode === 'CC'
+                      ? `共用 1 路恒流预驱：每颗 MOS 实际分摊 I_source/I_sink ÷ ${cfg.parallelCount}，关断保持 R_pd × ${cfg.parallelCount}。`
+                      : `共用 1 路电压预驱：每颗 MOS 实际分摊预驱内阻 Rdrv_on/off × ${cfg.parallelCount}（外置分立 Rg 不倍增）。`
+                    : `每颗并联 MOS 各由独立通道驱动，设定电流/预驱内阻按单颗独立生效。`}
+                </p>
+              </div>
+            )}
+          </div>
         )}
 
         <div className="space-y-3 pt-1 border-t border-line">
@@ -473,6 +519,77 @@ export function ConfigSidebar({
               onChange={(tdeadNs) => onChange({ tdeadNs })}
             />
           )}
+
+          {isThreePhase && (() => {
+            const mod = cfg.dynoModulation ?? {
+              mode: 'SVPWM' as const,
+              normalizedDepth: 0.8,
+              phaseOffsetDeg: 0,
+            };
+            const updateMod = (patch: Partial<typeof mod>) =>
+              onChange({
+                dynoModulation: {
+                  ...mod,
+                  ...patch,
+                },
+              });
+            return (
+              <div className="rounded-md border border-line bg-well/65 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-semibold text-fg">三相调制方式与调制度</span>
+                  <div
+                    role="group"
+                    aria-label="三相调制方式"
+                    className="grid grid-cols-2 gap-0.5 p-0.5 bg-elevated rounded-sm border border-line"
+                  >
+                    {(['SVPWM', 'DPWM1'] as const).map((m) => {
+                      const active = mod.mode === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          id={`btn_3ph_mod_${m.toLowerCase()}`}
+                          aria-pressed={active}
+                          onClick={() => updateMod({ mode: m })}
+                          className={`px-2 py-0.5 text-[11px] font-mono font-medium rounded-xs transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-accent text-accent-fg font-semibold'
+                              : 'text-fg-secondary hover:text-fg'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <ScalarField
+                    id="cfg_mod_depth"
+                    label="归一化调制度 M"
+                    step={0.05}
+                    min={0}
+                    max={1}
+                    value={mod.normalizedDepth}
+                    onChange={(v) => updateMod({ normalizedDepth: Math.min(1, Math.max(0, v)) })}
+                  />
+                  <ScalarField
+                    id="cfg_mod_phase"
+                    label="电压超前相角 φ"
+                    unit="°"
+                    step={5}
+                    min={-180}
+                    max={180}
+                    value={mod.phaseOffsetDeg}
+                    onChange={(v) => updateMod({ phaseOffsetDeg: Math.min(180, Math.max(-180, v)) })}
+                  />
+                </div>
+                <p className="text-[10.5px] text-fg-muted leading-snug">
+                  直接驱动 WCCA 144 点全电周期载波积分（含窄脉宽/死区吞没及 DPWM1 60° 钳位），并与六管波形联动。
+                </p>
+              </div>
+            );
+          })()}
         </div>
 
         {isSingle && cfg.singleSwitchLoadType !== 'RESISTIVE' && (

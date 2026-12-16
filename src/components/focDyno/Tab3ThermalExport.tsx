@@ -329,7 +329,7 @@ export const Tab3ThermalExport: React.FC<Tab3Props> = ({
     <div className="space-y-4">
       {/* Steady-state point & Export Configuration */}
       <div className="dyno-card space-y-4 rounded-md border p-4">
-      {pointResult?.alerts.iqSignAmbiguous && (
+      {pointResult && (pointResult.alerts.iqSignAmbiguous || pointResult.iqCandidatesA.length > 1 || pointResult.iqBranchConfirmed) && (
         <div className="dyno-alert-warn flex flex-wrap items-center justify-between gap-3 rounded-md border px-3.5 py-2.5 text-xs">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 shrink-0" />

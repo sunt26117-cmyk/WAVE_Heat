@@ -1,3 +1,4 @@
+import { computeDutySample } from '../../shared/modulation';
 import { solveRl, dutyForCurrent, integrateRlWindow, usesRl, type RlCycle, type RlInput } from './physics/steadyRl';
 import { gateRamp } from './physics/gateRamp';
 import {
@@ -21,6 +22,7 @@ import type {
   GateDriveResult,
   MosfetDevice,
   OperatingConfig,
+  ParallelGateDriveMode,
   RdsOnPoint,
   RdsTempPoint,
   ResolvedMosParams,
@@ -28,12 +30,27 @@ import type {
   ShootThroughResult,
   SweepSeries,
   SweepSeriesPoint,
+  ThreePhaseInverterSummary,
+  ThreePhaseModulationMetrics,
   TripletValue,
   VerdictStatus,
 } from './types';
 
-const SVPWM_INTEGRAL_STEPS = 36;
+const SVPWM_CYCLE_STEPS = 144;
 const PWM_TIMING_WARN_RATIO = 0.35;
+
+export function resolveParallelGateShareFactor(cfg: OperatingConfig): {
+  mode: ParallelGateDriveMode;
+  factor: number;
+} {
+  const nPar = Math.max(1, Math.round(cfg.parallelCount || 1));
+  const mode: ParallelGateDriveMode =
+    cfg.parallelGateDriveMode === 'PER_MOS_INDEPENDENT' ? 'PER_MOS_INDEPENDENT' : 'SHARED_DRIVER';
+  return {
+    mode,
+    factor: mode === 'SHARED_DRIVER' ? nPar : 1,
+  };
+}
 
 export function isNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
@@ -496,43 +513,54 @@ export function calcGateCurrents(
   let sink = Infinity;
   let usedParamsDesc: string;
   const vgsOriginTag = vgsBounds.mode === 'VBUS_CLAMP' ? ` [${vgsSourceNote}]` : '';
+  const { mode: parGateMode, factor: gateShareFactor } = resolveParallelGateShareFactor(cfg);
+  const shareNote =
+    gateShareFactor > 1 ? `（${gateShareFactor}并共用驱动）` : '';
   if (cc) {
     const rgExt = isSlow ? cfg.rgExtCC.max : isFast ? cfg.rgExtCC.min : cfg.rgExtCC.typ;
     // Active current sink uses the gate path. R_pd is the separate off-state pull-down.
     rTotOff = rTotOn = Math.max(0, rgIntEff + rgExt);
     const currentCorner = isSlow ? 'min' : isFast ? 'max' : 'typ';
-    source = Math.max(0, cfg.iSourceMa[currentCorner])/1000;
-    sink = Math.max(0, cfg.iSinkMa[currentCorner])/1000;
-    usedParamsDesc = `CC · Vgs=${f(vgsEff,2)} V${vgsOriginTag}, Vth=${f(vthEff,2)} V, Vpl=${f(vplEff,2)} V, Isource=${f(source*1000,2)} mA, Isink=${f(sink*1000,2)} mA, Rg=${f(rTotOff,3)} Ω, 放电转折电压=${f(sink*rTotOff,3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff+source*rTotOn,2)} V（未计驱动器压降）`;
+    const sourceTotal = Math.max(0, cfg.iSourceMa[currentCorner]) / 1000;
+    const sinkTotal = Math.max(0, cfg.iSinkMa[currentCorner]) / 1000;
+    source = sourceTotal / gateShareFactor;
+    sink = sinkTotal / gateShareFactor;
+    const splitDesc =
+      gateShareFactor > 1
+        ? `总 Isource/Isink=${f(sourceTotal * 1000, 2)}/${f(sinkTotal * 1000, 2)} mA ÷ ${gateShareFactor} → 单管 ${f(source * 1000, 2)}/${f(sink * 1000, 2)} mA`
+        : `Isource=${f(source * 1000, 2)} mA, Isink=${f(sink * 1000, 2)} mA`;
+    usedParamsDesc = `CC${shareNote} · Vgs=${f(vgsEff, 2)} V${vgsOriginTag}, Vth=${f(vthEff, 2)} V, Vpl=${f(vplEff, 2)} V, ${splitDesc}, Rg=${f(rTotOff, 3)} Ω, 放电转折电压=${f(sink * rTotOff, 3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff + source * rTotOn, 2)} V（未计驱动器压降）`;
   } else {
     const rgOnVal = isSlow ? cfg.rgOn.max : isFast ? cfg.rgOn.min : cfg.rgOn.typ;
     const rgOffVal = isSlow ? cfg.rgOff.max : isFast ? cfg.rgOff.min : cfg.rgOff.typ;
     const rDrvOnVal = isSlow ? cfg.rDrvOn.max : isFast ? cfg.rDrvOn.min : cfg.rDrvOn.typ;
     const rDrvOffVal = isSlow ? cfg.rDrvOff.max : isFast ? cfg.rDrvOff.min : cfg.rDrvOff.typ;
 
-    rTotOn = Math.max(0.1, rgIntEff + rgOnVal + rDrvOnVal);
-    rTotOff = Math.max(0.1, rgIntEff + rgOffVal + rDrvOffVal);
-    usedParamsDesc = `VR模式: |Vgs|=${f(vgsEff, 2)}V${vgsOriginTag}, |Vth|=${f(vthEff, 2)}V, |Vpl|=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${f(rDrvOnVal, 2)}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${f(rDrvOffVal, 2)}=${f(rTotOff, 2)}Ω`;
+    rTotOn = Math.max(0.1, rgIntEff + rgOnVal + rDrvOnVal * gateShareFactor);
+    rTotOff = Math.max(0.1, rgIntEff + rgOffVal + rDrvOffVal * gateShareFactor);
+    const rDrvOnExpr = gateShareFactor > 1 ? `${gateShareFactor}×${f(rDrvOnVal, 2)}` : f(rDrvOnVal, 2);
+    const rDrvOffExpr = gateShareFactor > 1 ? `${gateShareFactor}×${f(rDrvOffVal, 2)}` : f(rDrvOffVal, 2);
+    usedParamsDesc = `VR模式${shareNote}: |Vgs|=${f(vgsEff, 2)}V${vgsOriginTag}, |Vth|=${f(vthEff, 2)}V, |Vpl|=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${rDrvOnExpr}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${rDrvOffExpr}=${f(rTotOff, 2)}Ω`;
   }
 
-  const rise = gateRamp(vgsEff-vthEff, dvOn, rTotOn, source, cc);
+  const rise = gateRamp(vgsEff - vthEff, dvOn, rTotOn, source, cc);
   const fall = gateRamp(vplEff, vthEff, rTotOff, sink);
-  const pre = gateRamp(vgsEff, vgsEff-preEnd, rTotOn, source, cc);
+  const pre = gateRamp(vgsEff, vgsEff - preEnd, rTotOn, source, cc);
   const over = gateRamp(vgsEff, vplEff, rTotOff, sink);
   return {
     vgsEff, vthEff, vplEff, vplCheck, rgIntEff,
-    iOnEff: vgsTooLow ? 0 : cc ? source : dvOn/rTotOn,
-    iOffEff: Math.min(sink, Math.max(0,vplEff)/rTotOff),
+    iOnEff: vgsTooLow ? 0 : cc ? source : dvOn / rTotOn,
+    iOffEff: Math.min(sink, Math.max(0, vplEff) / rTotOff),
     iOnRiEff: vgsTooLow ? 0 : rise.amps,
     iOffFiEff: fall.amps,
     riseWeight: rise.meanProgress,
-    fallWeight: 1-fall.meanProgress,
+    fallWeight: 1 - fall.meanProgress,
     iOnDelayEff: vgsTooLow ? 0 : pre.amps,
     iOffDelayEff: over.amps,
     sinkLimitA: cc ? sink : undefined,
     zeroDriveCurrent: source <= 0 || sink <= 0,
     clampedOn: false,
-    clampedOff: cc && sink > vplEff/rTotOff,
+    clampedOff: cc && sink > vplEff / rTotOff,
     rTotOn,
     rTotOff,
     vgsTooLow,
@@ -540,6 +568,8 @@ export function calcGateCurrents(
     vgsDriveModeUsed: vgsBounds.mode,
     vgsSourceNote,
     vgsClampedByZener,
+    parallelGateDriveMode: parGateMode,
+    gateShareFactor,
     usedParamsDesc,
   };
 }
@@ -568,6 +598,11 @@ interface UnifiedTiming {
   topoSubst: string;
   commutation?: { conductionNs: number; diodeNs: number; dropV: number };
   rlLowCommutation?: { diodeNs: number; diodeAvgA: number; condRmsA: number };
+  /** 三相调制完整电周期采样与统计（仅 THREE_PHASE_SVPWM 有效） */
+  gateSwitchFraction?: number;
+  threePhaseModulation?: ThreePhaseModulationMetrics;
+  threePhaseHardCurrentsA?: number[];
+  threePhaseMaxHardCurrentA?: number;
 }
 
 /**
@@ -724,9 +759,20 @@ function resolveTopologyTiming(
     };
   }
 
-  // THREE_PHASE_SVPWM
-  const deadDuty = fswHz > 0 ? (2 * tdeadNs) / periodNs : 0;
-  if (fswHz > 0 && deadDuty >= 1 - 1e-9) {
+  // THREE_PHASE_SVPWM（支持 SVPWM / DPWM1 调制与 144 点全电周期载波积分及真实窄脉宽窗口校验）
+  const modMode: 'SVPWM' | 'DPWM1' = cfg.dynoModulation?.mode === 'DPWM1' ? 'DPWM1' : 'SVPWM';
+  const modDepth =
+    cfg.dynoModulation && Number.isFinite(cfg.dynoModulation.normalizedDepth)
+      ? Math.min(1, Math.max(0, cfg.dynoModulation.normalizedDepth))
+      : 0.8;
+  const phaseOffsetDeg =
+    cfg.dynoModulation && Number.isFinite(cfg.dynoModulation.phaseOffsetDeg)
+      ? cfg.dynoModulation.phaseOffsetDeg
+      : 0;
+  const phaseOffsetRad = (phaseOffsetDeg * Math.PI) / 180;
+
+  const rawDeadDuty = fswHz > 0 ? (2 * tdeadNs) / periodNs : 0;
+  if (fswHz > 0 && rawDeadDuty >= 1 - 1e-9) {
     return {
       hasPwmEdges: false,
       periodNs,
@@ -745,36 +791,161 @@ function resolveTopologyTiming(
       kDead: 0,
       kRr: 0,
       kOss: 0,
+      gateSwitchFraction: 0,
       topoFormula: '三相 SVPWM 时序越界: 2·t_dead ≥ T_sw',
       topoSubst: `2×${f(tdeadNs, 1)}ns ≥ T=${f(periodNs, 1)}ns`,
     };
   }
-  const hasPwmEdges = fswHz > 0;
-  const iRms = (iPerMosLoad / Math.SQRT2) * Math.sqrt(Math.max(0, 1 - deadDuty));
-  const iHalfAvg = (Math.SQRT2 / Math.PI) * iPerMosLoad;
-  const halfWinNs = hasPwmEdges ? Math.max(0, 0.5 * periodNs - tdeadNs) : Infinity;
+
+  const iPeak = Math.SQRT2 * iPerMosLoad;
+  if (fswHz <= 0) {
+    const iRmsStatic = iPerMosLoad / Math.SQRT2;
+    return {
+      hasPwmEdges: false,
+      periodNs: Infinity,
+      dutyEff: 0.5,
+      deadDuty: 0,
+      deadTimeTotalNs: 0,
+      onWindowNs: Infinity,
+      offWindowNs: Infinity,
+      oppOnWindowNs: Infinity,
+      pulseSwallowed: 'NONE',
+      periodDeadExceeded: false,
+      iRms: iRmsStatic,
+      iSwAvg: 0,
+      iDeadAvg: 0,
+      kComm: 0,
+      kDead: 0,
+      kRr: 0,
+      kOss: 0,
+      gateSwitchFraction: 0,
+      threePhaseModulation: {
+        mode: modMode,
+        normalizedDepth: modDepth,
+        phaseOffsetDeg,
+        minDutyPct: 50,
+        maxDutyPct: 50,
+        activeSwitchFraction: 0,
+        hardSwitchFraction: 0,
+        clampedCarrierCount: 0,
+        swallowedCarrierCount: 0,
+        totalCarriers: SVPWM_CYCLE_STEPS,
+      },
+      threePhaseHardCurrentsA: [],
+      threePhaseMaxHardCurrentA: 0,
+      topoFormula: '三相逆变器静止 (f_sw=0): 单管平均占空比 50%，I_rms = I_mos/√2，无开关沿与死区',
+      topoSubst: `f_sw=0, I_mos=${f(iPerMosLoad, 3)}A → 单管 D_eff=50.00%, I_rms=${f(iRmsStatic, 3)}A`,
+    };
+  }
+
+  let sumHsDuty = 0;
+  let sumDeadDuty = 0;
+  let sumDeadNs = 0;
+  let sumIRmsSq = 0;
+  let sumDeadWeightedA = 0;
+  let sumHardCurrentA = 0;
+  let minDuty = 1;
+  let maxDuty = 0;
+  let minOnWindowNs = Infinity;
+  let minOffWindowNs = Infinity;
+  let minOppOnWindowNs = Infinity;
+  let activeSwitchCount = 0;
+  let hardSwitchCount = 0;
+  let clampedCarrierCount = 0;
+  let swallowedCarrierCount = 0;
+  let maxHardCurrentA = 0;
+  const hardCurrentsA: number[] = [];
+
+  for (let k = 0; k < SVPWM_CYCLE_STEPS; k++) {
+    const theta = ((k + 0.5) * 2 * Math.PI) / SVPWM_CYCLE_STEPS;
+    const sinVal = Math.sin(theta);
+    const iInst = iPeak * sinVal;
+    const dCmd = computeDutySample(theta + phaseOffsetRad, modDepth, modMode).da;
+    if (dCmd < minDuty) minDuty = dCmd;
+    if (dCmd > maxDuty) maxDuty = dCmd;
+
+    const bt = resolveHalfBridgeTiming(periodNs, dCmd, tdeadNs);
+    sumHsDuty += bt.hsDuty;
+    sumDeadDuty += bt.deadDuty;
+    sumDeadNs += bt.totalDeadNs;
+    sumIRmsSq += iInst * iInst * bt.hsDuty;
+    if (iInst < 0) {
+      sumDeadWeightedA += -iInst * bt.deadDuty;
+    }
+
+    const isClamped = dCmd <= 1e-9 || dCmd >= 1 - 1e-9;
+    if (isClamped) {
+      clampedCarrierCount++;
+    } else if (bt.hsSwallowed || bt.lsSwallowed) {
+      swallowedCarrierCount++;
+    }
+
+    if (bt.hsHasPwmEdges) {
+      activeSwitchCount++;
+      if (bt.hsOnNs < minOnWindowNs) minOnWindowNs = bt.hsOnNs;
+      const offNs = Math.max(0, periodNs - bt.hsOnNs);
+      if (offNs < minOffWindowNs) minOffWindowNs = offNs;
+      if (bt.lsHasPwmEdges && bt.lsOnNs < minOppOnWindowNs) {
+        minOppOnWindowNs = bt.lsOnNs;
+      }
+      if (iInst > 0) {
+        hardSwitchCount++;
+        sumHardCurrentA += iInst;
+        hardCurrentsA.push(iInst);
+        if (iInst > maxHardCurrentA) maxHardCurrentA = iInst;
+      }
+    }
+  }
+
+  const dutyEff = sumHsDuty / SVPWM_CYCLE_STEPS;
+  const deadDuty = sumDeadDuty / SVPWM_CYCLE_STEPS;
+  const deadTimeTotalNs = sumDeadNs / SVPWM_CYCLE_STEPS;
+  const iRms = Math.sqrt(Math.max(0, sumIRmsSq / SVPWM_CYCLE_STEPS));
+  const iDeadWeightedA = sumDeadWeightedA / SVPWM_CYCLE_STEPS;
+  const iDeadAvg = deadDuty > 1e-12 ? iDeadWeightedA / deadDuty : 0;
+  const iSwAvg = sumHardCurrentA / SVPWM_CYCLE_STEPS;
+  const activeSwitchFraction = activeSwitchCount / SVPWM_CYCLE_STEPS;
+  const hardSwitchFraction = hardSwitchCount / SVPWM_CYCLE_STEPS;
+  const hasPwmEdges = activeSwitchCount > 0;
+
+  const threePhaseModulation: ThreePhaseModulationMetrics = {
+    mode: modMode,
+    normalizedDepth: modDepth,
+    phaseOffsetDeg,
+    minDutyPct: minDuty * 100,
+    maxDutyPct: maxDuty * 100,
+    activeSwitchFraction,
+    hardSwitchFraction,
+    clampedCarrierCount,
+    swallowedCarrierCount,
+    totalCarriers: SVPWM_CYCLE_STEPS,
+  };
 
   return {
     hasPwmEdges,
     periodNs,
-    dutyEff: Math.max(0, 1 - deadDuty),
+    dutyEff,
     deadDuty,
-    deadTimeTotalNs: hasPwmEdges ? 2 * tdeadNs : 0,
-    onWindowNs: halfWinNs,
-    offWindowNs: halfWinNs,
-    oppOnWindowNs: halfWinNs,
-    pulseSwallowed: 'NONE',
+    deadTimeTotalNs,
+    onWindowNs: Number.isFinite(minOnWindowNs) ? minOnWindowNs : Infinity,
+    offWindowNs: Number.isFinite(minOffWindowNs) ? minOffWindowNs : Infinity,
+    oppOnWindowNs: Number.isFinite(minOppOnWindowNs) ? minOppOnWindowNs : Infinity,
+    pulseSwallowed: swallowedCarrierCount > 0 ? 'BOTH' : 'NONE',
     periodDeadExceeded: false,
     iRms,
-    iSwAvg: hasPwmEdges ? iHalfAvg : 0,
-    iDeadAvg: hasPwmEdges ? iHalfAvg : 0,
+    iSwAvg: hasPwmEdges ? iSwAvg : 0,
+    iDeadAvg: hasPwmEdges || deadDuty > 0 ? iDeadAvg : 0,
     kComm: hasPwmEdges ? 1 : 0,
-    kDead: hasPwmEdges ? 1 : 0,
-    kRr: hasPwmEdges ? 0.5 : 0,
-    kOss: hasPwmEdges ? 1.0 : 0,
+    kDead: deadDuty > 0 ? 1 : 0,
+    kRr: hasPwmEdges && hardSwitchFraction > 0 ? hardSwitchFraction : 0,
+    kOss: hasPwmEdges ? 2 * hardSwitchFraction : 0,
+    gateSwitchFraction: activeSwitchFraction,
+    threePhaseModulation,
+    threePhaseHardCurrentsA: hardCurrentsA,
+    threePhaseMaxHardCurrentA: maxHardCurrentA,
     topoFormula:
-      '三相SVPWM: I_rms=(I_mos/√2)·√(1-2·t_dead·f_sw); 半波正弦 i(θ)=√2·I_mos·sinθ (36点积分求非线性开关与Qrr); 半周期窗口 T_win=0.5·T-t_dead',
-    topoSubst: `I_mos=(${f(iloadInput, 2)}/${nPar})×${f(imbalance, 2)}=${f(iPerMosLoad, 3)}A (I_pk=${f(iPerMosLoad * Math.SQRT2, 2)}A); D_dead=${f(deadDuty * 100, 2)}% → I_rms=${f(iRms, 3)}A, 半波均值=${f(iHalfAvg, 3)}A, 半周期窗=${f(halfWinNs / 1000, 3)}µs`,
+      `三相${modMode}(${SVPWM_CYCLE_STEPS}点全电周期载波积分): 单管平均占空比 D_eff=mean(D_hs(θ))，I_rms=√mean(i(θ)²·D_hs(θ))，最小有效导通窗 T_on,min=min(D_hs(θ)·T)；仅在非钳位且 i(θ)>0 载波计入硬开关`,
+    topoSubst: `调制=${modMode} (M=${f(modDepth, 2)}, φ=${f(phaseOffsetDeg, 1)}°, 指令D∈[${f(minDuty * 100, 1)}%, ${f(maxDuty * 100, 1)}%]), I_mos=(${f(iloadInput, 2)}/${nPar})×${f(imbalance, 2)}=${f(iPerMosLoad, 3)}A (I_pk=${f(iPeak, 2)}A); 单管 D_eff=${f(dutyEff * 100, 2)}%, D_dead=${f(deadDuty * 100, 2)}%, 有效开关载波占比=${f(activeSwitchFraction * 100, 1)}% → I_rms=${f(iRms, 3)}A, 最小脉宽窗=${Number.isFinite(minOnWindowNs) ? `${f(minOnWindowNs / 1000, 2)}µs` : 'N/A'}`,
   };
 }
 
@@ -1018,14 +1189,14 @@ function evaluateOperatingPoint(
 
     if (cfg.topology === 'THREE_PHASE_SVPWM') {
       svpwmIntegralUsed = true;
-      const iPeak = Math.SQRT2 * iPerMosLoad;
+      const hardCurrents = timing.threePhaseHardCurrentsA ?? [];
+      const iPeakHard = timing.threePhaseMaxHardCurrentA ?? 0;
       const vClampI = vbus + vsdTj;
       let sumPSwV = 0;
       let sumPSwI = 0;
 
-      for (let k = 0; k < SVPWM_INTEGRAL_STEPS; k++) {
-        const theta = ((k + 0.5) * Math.PI) / SVPWM_INTEGRAL_STEPS;
-        const iInst = iPeak * Math.sin(theta);
+      for (let k = 0; k < hardCurrents.length; k++) {
+        const iInst = hardCurrents[k];
         const kIk =
           iInst > 0
             ? Math.min(2.5, Math.sqrt(iInst / Math.max(1, p.testCondDyn.id_A)))
@@ -1038,15 +1209,15 @@ function evaluateOperatingPoint(
         sumPSwI += vClampI * iInst * (gd.riseWeight * tRiInst + gd.fallWeight * tFiInst) * 1e-9 * fswActiveHz;
       }
 
-      // 正弦半周期 [0, π] 发生硬开关，占全周期 2π 的 0.5
-      pSwVoltage = 0.5 * (sumPSwV / SVPWM_INTEGRAL_STEPS);
-      pSwCurrent = 0.5 * (sumPSwI / SVPWM_INTEGRAL_STEPS);
+      // 对全电周期 SVPWM_CYCLE_STEPS 个载波取平均（已自然扣除钳位/无硬换流载波）
+      pSwVoltage = sumPSwV / SVPWM_CYCLE_STEPS;
+      pSwCurrent = sumPSwI / SVPWM_CYCLE_STEPS;
       pSw = pSwVoltage + pSwCurrent;
 
-      // 时序预算按正弦峰值电流 I_pk 校核（保证峰值脉冲不越界）
+      // 时序预算按非钳位硬开关段最大瞬时电流校核（保证峰值脉冲不越界）
       const kIPk =
-        iPeak > 0
-          ? Math.min(2.5, Math.sqrt(iPeak / Math.max(1, p.testCondDyn.id_A)))
+        iPeakHard > 0
+          ? Math.min(2.5, Math.sqrt(iPeakHard / Math.max(1, p.testCondDyn.id_A)))
           : 0;
       const qgs2PkNc = qgs2RawNc * kIPk;
       tRiBudgetNs = qgs2PkNc / gd.iOnRiEff;
@@ -1054,7 +1225,7 @@ function evaluateOperatingPoint(
 
       // Equivalent Qgs2 retains each edge's physical duration and area factor.
       const denom = vClampI * timing.iSwAvg * 1e-9 * fswActiveHz *
-        (gd.riseWeight/gd.iOnRiEff + gd.fallWeight/gd.iOffFiEff);
+        (gd.riseWeight / gd.iOnRiEff + gd.fallWeight / gd.iOffFiEff);
       qgs2EffNc = denom > 0 ? pSwCurrent / denom : 0;
       tRiNs = qgs2EffNc / gd.iOnRiEff;
       tFiNs = qgs2EffNc / gd.iOffFiEff;
@@ -1213,6 +1384,21 @@ function evaluateOperatingPoint(
     }
     if (bridgeWarning && !pwmTimingMessage.includes(bridgeWarning)) {
       pwmTimingMessage = `${pwmTimingMessage}；${bridgeWarning}`;
+    }
+  }
+
+  if (
+    cfg.topology === 'THREE_PHASE_SVPWM' &&
+    timing.threePhaseModulation &&
+    timing.threePhaseModulation.swallowedCarrierCount > 0
+  ) {
+    const tp = timing.threePhaseModulation;
+    const swallowNote = `高调制度 ${tp.mode}(M=${f(tp.normalizedDepth, 2)}) 下有 ${tp.swallowedCarrierCount}/${tp.totalCarriers} 个载波的窄脉宽被死区吞没（已按限幅换流计入）`;
+    if (pwmTimingStatus !== 'FAIL') {
+      pwmTimingStatus = 'WARN';
+    }
+    if (!pwmTimingMessage.includes(swallowNote)) {
+      pwmTimingMessage = `${pwmTimingMessage}；${swallowNote}`;
     }
   }
 
@@ -1459,19 +1645,18 @@ function evaluateOperatingPoint(
       missingAppliedParams.push('Qrr');
       pRr = 0;
     } else if (cfg.topology === 'THREE_PHASE_SVPWM') {
-      const iPeak = Math.SQRT2 * iPerMosLoad;
+      const hardCurrents = timing.threePhaseHardCurrentsA ?? [];
       let sumScale = 0;
-      for (let k = 0; k < SVPWM_INTEGRAL_STEPS; k++) {
-        const theta = ((k + 0.5) * Math.PI) / SVPWM_INTEGRAL_STEPS;
-        const iInst = iPeak * Math.sin(theta);
+      for (let k = 0; k < hardCurrents.length; k++) {
+        const iInst = hardCurrents[k];
         if (iInst > 0) {
           sumScale += Math.sqrt(iInst / Math.max(1, p.testCondDiode.if_A));
         }
       }
-      // 仅在实际发生反向恢复的正半周换流事件上计入（占全周期 0.5）
-      qrrScaleAvg = sumScale / SVPWM_INTEGRAL_STEPS;
+      // 仅在实际发生反向恢复的非钳位硬换流载波上计入（对全周期 SVPWM_CYCLE_STEPS 均摊）
+      qrrScaleAvg = hardCurrents.length > 0 ? sumScale / hardCurrents.length : 0;
       qrrEffNc = (qrrBaseNc ?? 0) * qrrScaleAvg * hotFactorUsed;
-      pRr = 0.5 * qrrEffNc * 1e-9 * vbus * fswActiveHz;
+      pRr = (sumScale / SVPWM_CYCLE_STEPS) * (qrrBaseNc ?? 0) * hotFactorUsed * 1e-9 * vbus * fswActiveHz;
     } else {
       qrrScaleAvg =
         iOn > 0 ? Math.sqrt(iOn / Math.max(1, p.testCondDiode.if_A)) : 0;
@@ -1495,22 +1680,23 @@ function evaluateOperatingPoint(
     }
   }
 
-  // 7) 栅极驱动损耗
+  // 7) 栅极驱动损耗（三相 DPWM1 钳位区间不发生 Gate 切换，按有效开关载波占比折算）
+  const fswGateHz = fswActiveHz * (timing.gateSwitchFraction ?? 1);
   const qgEffC = qgEffNc * 1e-9;
-  const pGateTotal = qgEffC * gd.vgsEff * fswActiveHz;
+  const pGateTotal = qgEffC * gd.vgsEff * fswGateHz;
   let pGateMos = 0;
   let gateMosFormula = '';
   let gateMosSubst = '';
   if (cfg.driveMode !== 'CC' && timing.commutation) {
     // Charge-weighted gate current for the same piecewise Q-V curve as gateProfile.
     const { vgsEff: drive, vthEff: th, vplEff: pl, rTotOn, rTotOff } = gd;
-    const source = (qgs1Nc*(drive-th/2) + qgs2EffNc*(drive-(th+pl)/2)
-      + qgdEffNc*(drive-pl) + qOnOverNc*(drive-pl)*0.505) / rTotOn;
-    const sink = (qOverNc*(drive+pl)/2 + qgdEffNc*pl
-      + qgs2EffNc*(pl+th)/2 + qgs1Nc*th*0.50005) / rTotOff;
-    pGateMos = (source + sink) * gd.rgIntEff * 1e-9 * fswActiveHz;
+    const source = (qgs1Nc * (drive - th / 2) + qgs2EffNc * (drive - (th + pl) / 2)
+      + qgdEffNc * (drive - pl) + qOnOverNc * (drive - pl) * 0.505) / rTotOn;
+    const sink = (qOverNc * (drive + pl) / 2 + qgdEffNc * pl
+      + qgs2EffNc * (pl + th) / 2 + qgs1Nc * th * 0.50005) / rTotOff;
+    pGateMos = (source + sink) * gd.rgIntEff * 1e-9 * fswGateHz;
     gateMosFormula = 'P_gate_mos = Rg_int·f_sw·∮|Ig|·|dQ|，充电尾段截止于剩余压差 1%，放电尾段截止于 Vth 的 0.01%。';
-    gateMosSubst = `充电/放电积分=${f(source,3)}/${f(sink,3)} A·nC，Rg_int=${f(gd.rgIntEff,3)} Ω`;
+    gateMosSubst = `充电/放电积分=${f(source, 3)}/${f(sink, 3)} A·nC，Rg_int=${f(gd.rgIntEff, 3)} Ω`;
   } else if (cfg.driveMode === 'CC') {
     // ∫Ig² R dt = R∫|Ig| dQ. The VCP input energy needs its actual supply voltage.
     const sink = gd.sinkLimitA;
@@ -1522,17 +1708,17 @@ function evaluateOperatingPoint(
       qgdEffNc * gd.iOffEff + qPre * meanSink(isSingleResistive ? gd.vplEff : gd.vthEff, 0) +
       (isSingleResistive ? 0 : (rl ? qOffNc : qCurrent) * meanSink(gd.vplEff, gd.vthEff));
     const sourceIntegral = (qgs1Nc + qCurrent + qgdEffNc + qOnOverNc) * gd.iOnEff;
-    pGateMos = (sourceIntegral + sinkIntegral) * gd.rgIntEff * 1e-9 * fswActiveHz;
+    pGateMos = (sourceIntegral + sinkIntegral) * gd.rgIntEff * 1e-9 * fswGateHz;
     gateMosFormula =
-      'P_gate_total ≈ Qg_eff·Vgs·f_sw（栅极侧估算，未含 VCP 供电损耗），P_gate_mos = Rg_int·f_sw·∮|Ig|·|dQ|';
-    gateMosSubst = `Qg_eff=${f(qgEffNc, 2)} nC，充电/放电 ∫|Ig|·|dQ|=${f(sourceIntegral,3)}/${f(sinkIntegral,3)} A·nC，P_gate_total≈${f(pGateTotal,4)} W，P_gate_mos=${f(pGateMos,4)} W`;
+      'P_gate_total ≈ Qg_eff·Vgs·f_gate（栅极侧估算，未含 VCP 供电损耗），P_gate_mos = Rg_int·f_gate·∮|Ig|·|dQ|';
+    gateMosSubst = `Qg_eff=${f(qgEffNc, 2)} nC，有效开关频=${f(fswGateHz / 1000, 2)} kHz，充电/放电 ∫|Ig|·|dQ|=${f(sourceIntegral, 3)}/${f(sinkIntegral, 3)} A·nC，P_gate_total≈${f(pGateTotal, 4)} W，P_gate_mos=${f(pGateMos, 4)} W`;
   } else {
     const frac =
       0.5 * (gd.rgIntEff / Math.max(0.1, gd.rTotOn) + gd.rgIntEff / Math.max(0.1, gd.rTotOff));
     pGateMos = pGateTotal * frac;
     gateMosFormula =
-      'P_gate_total = Qg_eff·Vgs·f_sw; P_gate_mos = 0.5·P_gate_total·(Rg_int/Rtot_on + Rg_int/Rtot_off)';
-    gateMosSubst = `Qg_eff=${f(qgEffNc, 2)} nC → P_gate_total=${f(pGateTotal, 4)} W; 管内分压比=${f(frac * 100, 1)}% → P_gate_mos=${f(pGateMos, 4)} W`;
+      'P_gate_total = Qg_eff·Vgs·f_gate; P_gate_mos = 0.5·P_gate_total·(Rg_int/Rtot_on + Rg_int/Rtot_off)';
+    gateMosSubst = `Qg_eff=${f(qgEffNc, 2)} nC，有效开关频=${f(fswGateHz / 1000, 2)} kHz → P_gate_total=${f(pGateTotal, 4)} W; 管内分压比=${f(frac * 100, 1)}% → P_gate_mos=${f(pGateMos, 4)} W`;
   }
 
   // 8) 总功耗汇总（时序不可行或欠驱动时，PWM 总功耗置为 NaN）
@@ -2215,6 +2401,7 @@ export function solveSingleChannel(
   // 3. 并联标称均流整路功耗：用 I_load / N_par 调用同一套损耗公式，再乘 N_par（完全不受偏流系数影响）
   let pBypassCluster: number;
   let pPwmCluster: number;
+  let nomRef: SinglePointEval = ev;
   if (nPar === 1) {
     pBypassCluster = ev.pBypass;
     pPwmCluster = pmosBlockedPwm ? NaN : ev.pPwmTotal;
@@ -2237,13 +2424,39 @@ export function solveSingleChannel(
       ev.rl,
       iloadOverride !== null,
     );
+    nomRef = nomEval;
     pBypassCluster = Number.isFinite(ev.pBypass) ? nPar * nomEval.pBypass : NaN;
     pPwmCluster =
       pmosBlockedPwm || ev.pwmTimingStatus === 'FAIL' || nomEval.pwmTimingStatus === 'FAIL'
         ? NaN
         : nPar * nomEval.pPwmTotal;
   }
-  const pGateCluster = pmosBlockedPwm ? NaN : nPar * ev.pGateTotal;
+  const pGateCluster = pmosBlockedPwm ? NaN : nPar * nomRef.pGateTotal;
+  const invValid =
+    effectiveCfg.topology === 'THREE_PHASE_SVPWM' && !pmosBlockedPwm && Number.isFinite(pPwmCluster);
+  const scale6N = (v: number) => (invValid && Number.isFinite(v) ? 6 * nPar * v : NaN);
+  const inverterSummary: ThreePhaseInverterSummary | undefined =
+    effectiveCfg.topology === 'THREE_PHASE_SVPWM' && !pmosBlockedPwm
+      ? {
+          mosCountTotal: 6 * nPar,
+          parallelCount: nPar,
+          pSingleMosW: pmosBlockedPwm ? NaN : ev.pPwmTotal,
+          pPositionW: pPwmCluster,
+          pPhaseLegW: invValid ? 2 * pPwmCluster : NaN,
+          pInverterTotalW: invValid ? 6 * pPwmCluster : NaN,
+          pInverterGateTotalW: Number.isFinite(pGateCluster) ? 6 * pGateCluster : NaN,
+          partsTotal: {
+            pCond: scale6N(nomRef.pCond),
+            pSw: scale6N(nomRef.pSw),
+            pSwVoltage: scale6N(nomRef.pSwVoltage),
+            pSwCurrent: scale6N(nomRef.pSwCurrent),
+            pDead: scale6N(nomRef.pDead),
+            pRr: scale6N(nomRef.pRr),
+            pOss: scale6N(nomRef.pOss),
+            pGateMos: scale6N(nomRef.pGateMos),
+          },
+        }
+      : undefined;
 
   // 4. 构建 10 步完整校核追踪（与实际计算严格同源）
   const chTag = isMax ? 'Max 最劣 WCCA' : isMin ? 'Min 最小功耗' : 'Typ 典型值';
@@ -2294,7 +2507,10 @@ export function solveSingleChannel(
     step7Notes.push('默认上下桥采用同型号 MOSFET（使用当前器件 Qrr）；若上下桥异构选型，请以对侧低边续流管的 Qrr 核对本项。');
   }
   if (ev.svpwmIntegralUsed && ev.timing.hasPwmEdges && !ev.missingAppliedParams.includes('Qrr')) {
-    step7Notes.push('SVPWM 仅在实际发生反向恢复的换流半周期（36点正弦瞬时电流积分）计入 P_rr。');
+    const tp = ev.timing.threePhaseModulation;
+    step7Notes.push(
+      `三相 ${tp?.mode ?? 'SVPWM'} 仅在实际发生反向恢复的非钳位硬换流载波（${SVPWM_CYCLE_STEPS}点全周期积分，硬开关载波占比 ${f((tp?.hardSwitchFraction ?? 0.5) * 100, 1)}%）计入 P_rr。`,
+    );
   }
 
   const step8Notes: string[] = [];
@@ -2306,7 +2522,11 @@ export function solveSingleChannel(
   }
 
   const step10Notes: string[] = [];
-  if (nPar > 1) {
+  if (inverterSummary && Number.isFinite(inverterSummary.pInverterTotalW)) {
+    step10Notes.push(
+      `三相整桥汇总（共 ${inverterSummary.mosCountTotal} 颗，标称均流）：单开关位 = ${f(inverterSummary.pPositionW, 3)} W · 单相桥臂 = ${f(inverterSummary.pPhaseLegW, 3)} W · 三相逆变器 MOS 总功耗 = ${f(inverterSummary.pInverterTotalW, 3)} W（整桥预驱栅极总功耗 = ${f(inverterSummary.pInverterGateTotalW, 4)} W）。`,
+    );
+  } else if (nPar > 1) {
     step10Notes.push(
       `并联 ${nPar} 颗标称均流整路 PWM 总功耗 = ${f(pPwmCluster, 3)} W（按单管 ${f(iNominalPerMos, 2)}A 同公式计算 × ${nPar}，不受偏流系数影响）；整路预驱功耗 = ${f(pGateCluster, 4)} W`,
     );
@@ -2384,7 +2604,7 @@ export function solveSingleChannel(
         : isSingleResistive
         ? 'P_sw,V = (1/6)·Vbus·I_sw·(t_fv+t_rv)·f_sw; P_sw,I = 0; 脉宽校核: td_on+t_fv ≤ T_on, td_off+t_rv ≤ T_off'
         : ev.svpwmIntegralUsed
-          ? 'SVPWM 36点半波积分: P_sw,V = (1/2N)Σ 0.5·Vbus·i(θ)·(t_fv+t_rv)·f_sw; P_sw,I = (1/2N)Σ (Vbus+Vsd)·i(θ)·(k_ri·t_ri(θ)+k_fi·t_fi(θ))·f_sw; P_sw = P_sw,V + P_sw,I'
+          ? `三相${ev.timing.threePhaseModulation?.mode ?? 'SVPWM'} ${SVPWM_CYCLE_STEPS}点全电周期非钳位硬换流积分: P_sw,V = (1/N)Σ 0.5·Vbus·i(θ)·(t_fv+t_rv)·f_sw; P_sw,I = (1/N)Σ (Vbus+Vsd)·i(θ)·(k_ri·t_ri(θ)+k_fi·t_fi(θ))·f_sw; P_sw = P_sw,V + P_sw,I`
           : 'P_sw,V = 0.5·Vbus·I_sw·(t_fv+t_rv)·f_sw·k_comm; P_sw,I = Vbus·I_sw·(k_ri·t_ri+k_fi·t_fi)·f_sw·k_comm; P_sw = P_sw,V + P_sw,I',
       substitution:
         ev.pwmTimingStatus === 'FAIL'
@@ -2425,7 +2645,7 @@ export function solveSingleChannel(
       formula: ev.rl
         ? 'Qrr_eff = Qrr × √(I谷 / If_test) × k_hot，P_rr = Qrr_eff × Vbus × f_sw × k_rr。续流已断时取零。'
         : ev.svpwmIntegralUsed
-        ? 'SVPWM 36点半波换流积分: P_rr = 0.5 × Qrr × mean(√(i(θ)/If_test)) × k_hot × Vbus × f_sw'
+        ? `三相${ev.timing.threePhaseModulation?.mode ?? 'SVPWM'} ${SVPWM_CYCLE_STEPS}点非钳位硬换流积分: P_rr = (1/N)Σ Qrr·√(i(θ)/If_test)·k_hot·Vbus·f_sw`
         : 'Qrr_eff = Qrr × √(I_mos / If_test) × k_hot; P_rr = Qrr_eff × Vbus × f_sw × k_rr',
       substitution: ev.missingAppliedParams.includes('Qrr')
         ? `器件 Qrr 字段为 null（缺失未计入，区别于已知 0 nC）；k_rr=${ev.timing.kRr} → 暂按 0 W 计入`
@@ -2607,6 +2827,8 @@ export function solveSingleChannel(
           pOss: ev.pOss,
           pGateMos: ev.pGateMos,
         },
+    threePhaseModulation: ev.timing.threePhaseModulation,
+    inverterSummary,
     steps: pmosStaticSteps ?? steps,
   };
 }
@@ -2697,10 +2919,11 @@ export function calcShootThroughWcca(
   const tVfMinNs = gdFast.iOnEff > 0 ? Math.max(1.0, qgdMinEffNc / gdFast.iOnEff) : Infinity;
   const dvdtMaxVns = Number.isFinite(tVfMinNs) ? cfg.vbus.max / tVfMinNs : 0;
 
+  const { factor: gateShareFactor } = resolveParallelGateShareFactor(cfg);
   const rPullMax =
     cfg.driveMode === 'CC'
-      ? (p.rgInt.max ?? 1.5) + cfg.rgExtCC.max + cfg.rPdCC.max
-      : (p.rgInt.max ?? 1.5) + cfg.rgOff.max + cfg.rDrvOff.max;
+      ? (p.rgInt.max ?? 1.5) + cfg.rgExtCC.max + cfg.rPdCC.max * gateShareFactor
+      : (p.rgInt.max ?? 1.5) + cfg.rgOff.max + cfg.rDrvOff.max * gateShareFactor;
 
   let millerStatus: VerdictStatus = 'N/A';
   let vMiller = NaN;
@@ -2990,14 +3213,11 @@ export function evaluateDevice(
   };
 }
 
-export function runSweepForDevices(
-  devices: MosfetDevice[],
-  indices: number[],
-  cfg: OperatingConfig,
+export function buildSweepCurrents(
   iStart: number,
   iEnd: number,
   iStep: number,
-): { currents: number[]; series: SweepSeries[] } {
+): number[] {
   const start = Math.max(0, iStart);
   const end = Math.max(start, iEnd);
   const step = Math.max(0.1, iStep);
@@ -3007,6 +3227,18 @@ export function runSweepForDevices(
     currents.push(Math.round(cur * 1000) / 1000);
   }
   if (currents.length === 0) currents.push(start);
+  return currents;
+}
+
+export function runSweepForDevices(
+  devices: MosfetDevice[],
+  indices: number[],
+  cfg: OperatingConfig,
+  iStart: number,
+  iEnd: number,
+  iStep: number,
+): { currents: number[]; series: SweepSeries[] } {
+  const currents = buildSweepCurrents(iStart, iEnd, iStep);
 
   const series: SweepSeries[] = indices
     .filter((i) => i >= 0 && i < devices.length)

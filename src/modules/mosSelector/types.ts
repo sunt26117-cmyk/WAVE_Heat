@@ -9,6 +9,7 @@ export type TopologyType =
 export type BridgeSide = 'HIGH_SIDE' | 'LOW_SIDE';
 export type SingleSwitchLoadType = 'INDUCTIVE' | 'RESISTIVE' | 'RL';
 export type DriveMode = 'CC' | 'VR';
+export type ParallelGateDriveMode = 'SHARED_DRIVER' | 'PER_MOS_INDEPENDENT';
 export type ChannelType = 'N-Channel' | 'P-Channel';
 export type VgsDriveMode = 'MANUAL' | 'VBUS_CLAMP';
 export type ParamSource = 'orig' | 'derived' | 'missing';
@@ -123,6 +124,8 @@ export interface OperatingConfig {
   parallelCount: number;
   /** 并联均流不平衡系数（仅用于 Max WCCA，默认 1.10） */
   parallelImbalance: number;
+  /** 并联 MOS 栅极驱动定义：SHARED_DRIVER 共用一路预驱（CC 按 N 均分电流，VR 公共 Rdrv 按 N 折算） | PER_MOS_INDEPENDENT 每颗独立驱动 */
+  parallelGateDriveMode?: ParallelGateDriveMode;
   /** 单管 PWM 负载性质：感性续流钳位 (0.5) 或 阻性负载 (1/6) */
   singleSwitchLoadType: SingleSwitchLoadType;
   loadRMilliohm: number;
@@ -244,8 +247,45 @@ export interface GateDriveResult {
   vgsSourceNote?: string;
   /** 在 Vbus 钳位联动模式下当前角点是否进入齐纳钳位区 */
   vgsClampedByZener?: boolean;
+  /** 并联栅极驱动模式及单管等效分流倍数（1 = 独立驱动或单颗；N = N 颗共用一路预驱） */
+  parallelGateDriveMode?: ParallelGateDriveMode;
+  gateShareFactor?: number;
   /** 便于校核展示所选用的外部驱动参数值 */
   usedParamsDesc: string;
+}
+
+export interface ThreePhaseModulationMetrics {
+  mode: 'SVPWM' | 'DPWM1';
+  normalizedDepth: number;
+  phaseOffsetDeg: number;
+  minDutyPct: number;
+  maxDutyPct: number;
+  /** 单管实际发生 Gate 切换的载波占比（连续 SVPWM 为 1.0，DPWM1 约 2/3） */
+  activeSwitchFraction: number;
+  /** 单管发生硬开关的载波占比（连续 SVPWM 为 0.5，DPWM1 取决于功率因数角） */
+  hardSwitchFraction: number;
+  clampedCarrierCount: number;
+  swallowedCarrierCount: number;
+  totalCarriers: number;
+}
+
+export interface ThreePhaseInverterSummary {
+  /** 三相逆变器 MOS 总颗数 = 6 × parallelCount */
+  mosCountTotal: number;
+  /** 单开关位置并联颗数 N */
+  parallelCount: number;
+  /** 单颗 MOS 功耗（含 Max 偏流系数） */
+  pSingleMosW: number;
+  /** 单开关位置功耗（N 颗标称均流，不含偏流放大） */
+  pPositionW: number;
+  /** 单相桥臂功耗（2N 颗标称均流） */
+  pPhaseLegW: number;
+  /** 三相逆变器 6 位置 MOS 总功耗（6N 颗标称均流） */
+  pInverterTotalW: number;
+  /** 三相逆变器 6 位置预驱栅极总功耗（6N 颗） */
+  pInverterGateTotalW: number;
+  /** 三相逆变器 6 位置各分项总损耗（6N 颗标称均流） */
+  partsTotal: LossBreakdown;
 }
 
 export interface LossBreakdown {
@@ -355,6 +395,10 @@ export interface ChannelResult {
   /** 并联总计预驱总栅极功耗 (W) */
   pGateCluster: number;
   parts: LossBreakdown;
+  /** 三相调制与窄脉宽统计（仅 THREE_PHASE_SVPWM 有效） */
+  threePhaseModulation?: ThreePhaseModulationMetrics;
+  /** 三相逆变器分层总功耗汇总（单管 / 单开关位 / 单相桥臂 / 6位置整桥，仅 THREE_PHASE_SVPWM 有效） */
+  inverterSummary?: ThreePhaseInverterSummary;
   /** 完整公式与代入校核步骤（与计算结果严格同源） */
   steps: CalculationStep[];
 }

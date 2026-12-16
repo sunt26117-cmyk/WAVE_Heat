@@ -11,4 +11,6 @@ public/wvp-ui-review-pack.zip
 src-tauri/target/
 release-windows-portable/
 dist-patch/
-
+waveform-viewer-pro.html
+public/waveform-viewer-standalone.html
+public/waveform-viewer-offline.json

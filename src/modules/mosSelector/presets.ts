@@ -128,6 +128,7 @@ export const DEFAULT_CONFIG: OperatingConfig = {
   dutyPct: makeTolParam(50, 5, 0, 100),
   parallelCount: 1,
   parallelImbalance: 1.1,
+  parallelGateDriveMode: 'SHARED_DRIVER',
   singleSwitchLoadType: 'INDUCTIVE',
   loadRMilliohm: 300,
   loadLUh: 50,
@@ -231,6 +232,8 @@ export function normalizeOperatingConfig(raw: unknown): OperatingConfig {
     ),
     parallelCount: Math.max(1, Math.min(8, Math.round(num(r.parallelCount, DEFAULT_CONFIG.parallelCount)))),
     parallelImbalance: num(r.parallelImbalance, DEFAULT_CONFIG.parallelImbalance),
+    parallelGateDriveMode:
+      r.parallelGateDriveMode === 'PER_MOS_INDEPENDENT' ? 'PER_MOS_INDEPENDENT' : 'SHARED_DRIVER',
     singleSwitchLoadType:
       r.singleSwitchLoadType === 'RL' ? 'RL' : r.singleSwitchLoadType === 'RESISTIVE' ? 'RESISTIVE' : 'INDUCTIVE',
     loadRMilliohm: num(r.loadRMilliohm, DEFAULT_CONFIG.loadRMilliohm),
