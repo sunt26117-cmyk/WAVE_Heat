@@ -178,6 +178,149 @@ export function runCandidateThermalComparison(
   };
 }
 
+export interface MultiMosBatchCandidate {
+  id: string;
+  label: string;
+  devicePartNumber?: string;
+  color: string;
+  powerModel: import('../../../contracts/thermalContracts').PowerTempModel;
+}
+
+export interface MultiMosBatchRunItem {
+  candidateId: string;
+  label: string;
+  devicePartNumber?: string;
+  color: string;
+  sweptSourceIds: ThermalSourceId[];
+  fixedSourceIds: ThermalSourceId[];
+  result: import('../../../contracts/thermalContracts').ThermalResult;
+}
+
+export interface MultiMosBatchSimulationResult {
+  valid: boolean;
+  runs: MultiMosBatchRunItem[];
+  sweptSourceIds: ThermalSourceId[];
+  fixedSourceIds: ThermalSourceId[];
+  warnings: string[];
+  errors: string[];
+}
+
+/**
+ * Runs coupled multi-heat-source simulations across K candidate MOSFET P(T) models
+ * for ANY number of board heat-source positions (N >= 1):
+ * - Positions in `sweptSourceIds` (bound to pushed MOS P(T)) are swept across all K candidates,
+ *   preserving each position's own per-stage multiplier (`modelScale`).
+ * - Positions NOT in `sweptSourceIds` (manual fixed power in W) keep their exact identical
+ *   manual power input across all K runs while remaining thermally coupled on the PCBA.
+ */
+export function runMultiMosBatchSimulation(
+  baseJob: ThermalJob,
+  candidates: MultiMosBatchCandidate[],
+  sweptSourceIds: ThermalSourceId[],
+): MultiMosBatchSimulationResult {
+  const warnings: string[] = [];
+  const errors: string[] = [];
+
+  if (!candidates || candidates.length === 0) {
+    return {
+      valid: false,
+      runs: [],
+      sweptSourceIds: [],
+      fixedSourceIds: [...baseJob.model.sourceIds],
+      warnings,
+      errors: ['没有可用于对比的推送 MOS 功耗模型。'],
+    };
+  }
+
+  const sweptSet = new Set<ThermalSourceId>(
+    sweptSourceIds.filter((id) => baseJob.model.sourceIds.includes(id)),
+  );
+  const resolvedSwept = baseJob.model.sourceIds.filter((id) => sweptSet.has(id));
+  const resolvedFixed = baseJob.model.sourceIds.filter((id) => !sweptSet.has(id));
+
+  if (resolvedSwept.length === 0) {
+    return {
+      valid: false,
+      runs: [],
+      sweptSourceIds: [],
+      fixedSourceIds: resolvedFixed,
+      warnings,
+      errors: ['请至少为一个管位选择推送的 MOS 功耗源。'],
+    };
+  }
+
+  const runs: MultiMosBatchRunItem[] = [];
+
+  for (const cand of candidates) {
+    const nextBindings: Record<string, SourcePowerBinding> = {};
+    for (const sid of baseJob.model.sourceIds) {
+      const prev = baseJob.sourceBindings[sid];
+      if (sweptSet.has(sid)) {
+        nextBindings[sid] = {
+          sourceId: sid,
+          mode: 'temp_model',
+          powerModel: cand.powerModel,
+          tempLimitC: prev?.tempLimitC ?? 150,
+        };
+      } else {
+        nextBindings[sid] = prev
+          ? { ...prev, sourceId: sid, mode: 'fixed', powerModel: null }
+          : { sourceId: sid, mode: 'fixed', powerModel: null, tempLimitC: 150 };
+      }
+    }
+
+    const nextStages: ThermalPowerStage[] = baseJob.stages.map((st) => {
+      const nextScale: Partial<Record<ThermalSourceId, number>> = { ...(st.modelScale ?? {}) };
+      for (const sid of resolvedSwept) {
+        if (!Number.isFinite(nextScale[sid])) {
+          const fw = st.fixedPowerW[sid];
+          nextScale[sid] = fw === 0 ? 0 : 1;
+        }
+      }
+      return {
+        ...st,
+        fixedPowerW: { ...st.fixedPowerW },
+        modelScale: nextScale,
+      };
+    });
+
+    const job: ThermalJob = {
+      ...baseJob,
+      jobId: `${baseJob.jobId}_batch_${cand.id}`,
+      sourceBindings: nextBindings,
+      stages: nextStages,
+    };
+
+    const res = solveThermalJob(job);
+    if (!res.valid && res.errors.length > 0) {
+      warnings.push(`${cand.devicePartNumber || cand.label}：${res.errors[0]}`);
+    }
+    runs.push({
+      candidateId: cand.id,
+      label: cand.label,
+      devicePartNumber: cand.devicePartNumber || cand.powerModel.devicePartNumber,
+      color: cand.color,
+      sweptSourceIds: resolvedSwept,
+      fixedSourceIds: resolvedFixed,
+      result: res,
+    });
+  }
+
+  const anyValid = runs.some((r) => r.result.valid);
+  if (!anyValid) {
+    errors.push(warnings[0] || '所有候选 MOS 仿真均未通过校验或求解失败。');
+  }
+
+  return {
+    valid: anyValid,
+    runs,
+    sweptSourceIds: resolvedSwept,
+    fixedSourceIds: resolvedFixed,
+    warnings,
+    errors,
+  };
+}
+
 function scaleJobPower(job: ThermalJob, scale: number): ThermalJob {
   const nextStages: ThermalPowerStage[] = job.stages.map((stg) => {
     const fixedPowerW: Partial<Record<ThermalSourceId, number>> = {};

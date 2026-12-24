@@ -14,7 +14,9 @@ export interface WaveInput {
   ron: number;
   diodeV: number;
   gate: GateInput;
+  lowGate?: GateInput;
   reference?: EdgeTimes;
+  lowReference?: EdgeTimes;
   recovery?: { chargeNc: number; durationNs: number };
 }
 
@@ -94,10 +96,11 @@ export function switchingFractions(profile: ReturnType<typeof gateProfile> | nul
 
 export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   const { topology, busV, currentA, duty, ron, diodeV, frequencyHz, gate } = input;
+  const lsGate = input.lowGate ?? gate;
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 20 ||
-      ![busV,currentA,duty,ron,diodeV,frequencyHz,input.deadNs,gate.drive].every(Number.isFinite) ||
+      ![busV,currentA,duty,ron,diodeV,frequencyHz,input.deadNs,gate.drive,lsGate.drive].every(Number.isFinite) ||
       busV <= 0 || currentA < 0 || duty < 0 || duty > 1 || ron <= 0 || diodeV < 0 ||
-      input.deadNs < 0 || frequencyHz < 0 || gate.drive <= 0 || ron * currentA >= busV) {
+      input.deadNs < 0 || frequencyHz < 0 || gate.drive <= 0 || lsGate.drive <= 0 || ron * currentA >= busV) {
     throw new Error('工况超出分段模型范围，请检查电压、电流、导通电阻和时序。');
   }
   if (topology === 'static' && duty !== 0 && duty !== 1) {
@@ -113,8 +116,10 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   const split = duty * period;
   const hsActive = bt ? bt.hsHasPwmEdges : switching;
   const lsActive = bt ? bt.lsHasPwmEdges : false;
-  const anyActive = hsActive || lsActive;
-  const profile = anyActive ? gateProfile(gate, resistive, input.reference) : null;
+  const hsProfile = hsActive ? gateProfile(gate, resistive, input.reference) : null;
+  const lsRef = input.lowGate ? input.lowReference : input.reference;
+  const lsProfile = lsActive ? gateProfile(lsGate, resistive, lsRef) : null;
+  const anyProfile = hsProfile || lsProfile;
   const markers: Marker[] = [];
   const warnings: string[] = [];
   if (bt) {
@@ -152,30 +157,36 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   }
   const recovery = hsActive && !resistive && (!input.rl || input.rl.valleyA > 0) ? input.recovery : undefined;
   let recoveryStart = 0;
-  if (profile) {
-    const { times: e, on, off } = profile;
-    const activeWindows: number[] = [];
-    if (bt) {
-      if (hsActive) activeWindows.push(bt.hsOnNs);
-      if (lsActive) activeWindows.push(bt.lsOnNs);
-    } else {
-      activeWindows.push(split);
+  if (anyProfile) {
+    let tailTruncated = false;
+    const validateSide = (
+      p: ReturnType<typeof gateProfile>,
+      opp: ReturnType<typeof gateProfile> | null,
+      onWin: number,
+      oppOnWin: number,
+    ) => {
+      const offWin = bt
+        ? opp
+          ? Math.min(dead + opp.times.delayOn, period - onWin)
+          : period - onWin
+        : period - split;
+      if (onWin <= 0 || p.on > onWin + 1e-5 || p.off > offWin + 1e-5) {
+        throw new Error(`时序不可行：开通需 ${p.on.toFixed(1)} ns，可用 ${onWin.toFixed(1)} ns；关断需 ${p.off.toFixed(1)} ns，可用 ${offWin.toFixed(1)} ns。`);
+      }
+      const tailBudget = bt
+        ? opp
+          ? oppOnWin + 2 * dead
+          : offWin
+        : offWin;
+      if (p.on + p.top > onWin || p.off + p.tail > tailBudget) tailTruncated = true;
+    };
+    if (hsProfile) {
+      validateSide(hsProfile, lsProfile, bt ? bt.hsOnNs : split, bt ? bt.lsOnNs : period - split);
     }
-    const window = Math.min(...activeWindows);
-    const offWindow = bt
-      ? hsActive && lsActive
-        ? Math.min(dead + e.delayOn, period - Math.max(...activeWindows))
-        : period - Math.max(...activeWindows)
-      : period - split;
-    if (window <= 0 || on > window + 1e-5 || off > offWindow + 1e-5) {
-      throw new Error(`时序不可行：开通需 ${on.toFixed(1)} ns，可用 ${window.toFixed(1)} ns；关断需 ${off.toFixed(1)} ns，可用 ${offWindow.toFixed(1)} ns。`);
+    if (lsProfile && bt) {
+      validateSide(lsProfile, hsProfile, bt.lsOnNs, bt.hsOnNs);
     }
-    const tailBudget = bt
-      ? hsActive && lsActive
-        ? window + 2 * dead
-        : offWindow
-      : offWindow;
-    if (on + profile.top > window || off + profile.tail > tailBudget) {
+    if (tailTruncated) {
       warnings.push('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
     }
     if (dead > 0) {
@@ -183,25 +194,26 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
       span(split, dead, '死区', 'dead');
     }
     for (const low of bridge ? [false, true] : [false]) {
-      if (low && !lsActive) continue;
-      if (!low && !hsActive) continue;
+      const p = low ? lsProfile : hsProfile;
+      if (!p) continue;
+      const { times: e, on, off } = p;
       const rise = low ? split + dead : dead;
       const fall = low ? 0 : split;
-      for (const offset of profile.onKnots) boundary(rise+offset);
-      for (const offset of profile.offKnots) boundary(fall+offset);
+      for (const offset of p.onKnots) boundary(rise + offset);
+      for (const offset of p.offKnots) boundary(fall + offset);
       span(rise, e.delayOn, low ? undefined : '开通延时');
       span(rise + e.delayOn, e.riseI, low ? undefined : 'Id 上升', 'on', 'current');
       span(rise + e.delayOn + e.riseI, e.fallV, low ? undefined : 'Vds 下降', 'on', 'voltage');
-      span(rise + on, profile.top);
+      span(rise + on, p.top);
       span(fall, e.delayOff, low ? undefined : '关断延时', 'off');
       span(fall + e.delayOff, e.riseV, low ? undefined : 'Vds 上升', 'off', 'voltage');
       span(fall + e.delayOff + e.riseV, e.fallI, low ? undefined : 'Id 下降', 'off', 'current');
-      span(fall + off, profile.tail);
+      span(fall + off, p.tail);
     }
-    if (recovery) {
+    if (recovery && hsProfile) {
       const { durationNs, chargeNc } = recovery;
       if (!(durationNs > 0 && chargeNc >= 0 && Number.isFinite(durationNs + chargeNc))) throw new Error('反向恢复参数无效。');
-      recoveryStart = dead + e.delayOn + e.riseI;
+      recoveryStart = dead + hsProfile.times.delayOn + hsProfile.times.riseI;
       if (recoveryStart + durationNs > split) throw new Error('反向恢复时间超出导通窗口。');
       span(recoveryStart, durationNs, '反向恢复', 'rr');
       knots.push(recoveryStart + durationNs / 2);
@@ -216,7 +228,7 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
   const traces: Trace[] = signals.map(name => ({ name, unit: units[name], t: time, v: new Float32Array(time.length) }));
   const data = Object.fromEntries(traces.map(ch => [ch.name,ch.v])) as Partial<Record<Signal,Float32Array>>;
   const dt = rateHz ? period * cycles / (time.length - 1) : 0;
-  if (profile && dt && markers.some(m => (m.endS-m.startS)*1e9 < 10*dt)) {
+  if (anyProfile && dt && markers.some(m => (m.endS-m.startS)*1e9 < 10*dt)) {
     warnings.push('部分边沿不足 10 个采样间隔，请提高采样率或切换自适应采样。');
   }
 
@@ -229,7 +241,7 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
       ? bt.isStaticEndpoint
         ? duty === 1
         : hsActive && t >= dead && t < split
-      : profile
+      : anyProfile
         ? t >= dead && t < split
         : duty === 1;
     const low = bt
@@ -239,9 +251,9 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
       : false;
     const hsAge = high ? t - dead : (t < split ? period : 0) + t - split;
     const lsAge = low ? t - split - dead : t;
-    const hs = profile && hsActive ? profile.sample(high, hsAge) : { v: high ? gate.drive : 0, i: 0 };
-    const ls = profile && lsActive ? profile.sample(low, lsAge) : { v: low ? gate.drive : 0, i: 0 };
-    const { iFraction, vFraction } = switchingFractions(hsActive ? profile : null, high, hsAge, resistive);
+    const hs = hsProfile ? hsProfile.sample(high, hsAge) : { v: high ? gate.drive : 0, i: 0 };
+    const ls = lsProfile ? lsProfile.sample(low, lsAge) : { v: low ? lsGate.drive : 0, i: 0 };
+    const { iFraction, vFraction } = switchingFractions(hsProfile, high, hsAge, resistive);
     const irr = recovery ? 2 * recovery.chargeNc / recovery.durationNs *
       Math.max(0, 1 - Math.abs(2 * (t - recoveryStart) / recovery.durationNs - 1)) : 0;
     const windingA = input.rl ? rlCurrent(input.rl,t*1e-9) : currentA;
@@ -250,14 +262,14 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
     const id = branchA * iFraction + irr;
     const idLow = id - load;
     // Approximate diode/channel current sharing from the opposite gate voltage.
-    const share = !lsActive || !profile
+    const share = !lsProfile
       ? Number(low)
-      : Math.min(1, Math.max(0, (ls.v - gate.threshold) / Math.max(1e-9, gate.plateau - gate.threshold)));
+      : Math.min(1, Math.max(0, (ls.v - lsGate.threshold) / Math.max(1e-9, lsGate.plateau - lsGate.threshold)));
     const clamp = bridge && idLow < 0 ? (1 - share) * diodeV + share * Math.min(diodeV, -idLow * ron) : 0;
     const freewheelV = input.rl && !bridge && branchA>0 ? diodeV : clamp;
     const vds = (busV + freewheelV) * vFraction + (1 - vFraction) * branchA * ron;
     const sample: Record<Signal, number> = {
-      PWM_HS: high ? gate.drive : 0, PWM_LS: low ? gate.drive : 0,
+      PWM_HS: high ? gate.drive : 0, PWM_LS: low ? lsGate.drive : 0,
       Vgs_HS: hs.v, Vgs_LS: ls.v, Ig_HS: hs.i, Ig_LS: ls.i,
       Id_HS: id, Id_LS: idLow, Vds_HS: vds, Vds_LS: busV - vds,
       Vsw: busV - vds, I_load: input.rl ? windingA : load, I_branch: branchA, I_rr: irr,
@@ -288,7 +300,7 @@ export function simulate(input: WaveInput, cycles = 5, rateHz?: number) {
     recoveryNc: average('I_rr') * period,
   };
   return {
-    time, traces, markers, warnings, audit, times: profile?.times, periodS: period * 1e-9,
+    time, traces, markers, warnings, audit, times: hsProfile?.times ?? lsProfile?.times, periodS: period * 1e-9,
     metadata: { dataProvenance: 'simulated_switching', sourceModel: input.reference ? 'L1' : 'L2',
       timebasePolicy: rateHz ? 'measured-clock' : 'adaptive-solver', sampleRate: rateHz ? 1e9 / dt : null } as const,
   };

@@ -1,9 +1,21 @@
 import { usesRl } from '../../modules/mosSelector/physics/steadyRl';
 import { DEFAULT_VGS_CLAMP_ZENER, isPmosDevice, resolveEffectiveVgsBounds } from '../../modules/mosSelector/polarity';
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, Play, RotateCcw, Save, Trash2 } from 'lucide-react';
-import type { AutomotivePreset, MosfetDevice, OperatingConfig, SavedConfigPreset } from '../../modules/mosSelector/types';
-import { AUTOMOTIVE_PRESETS } from '../../modules/mosSelector/presets';
+import { ChevronDown, ChevronRight, Copy, Play, RotateCcw, Save, Trash2 } from 'lucide-react';
+import type {
+  AutomotivePreset,
+  BridgeSide,
+  MosfetDevice,
+  OperatingConfig,
+  SavedConfigPreset,
+  SideGateDriveParams,
+} from '../../modules/mosSelector/types';
+import {
+  AUTOMOTIVE_PRESETS,
+  extractHighSideGateDrive,
+  hasAsymmetricBridgeGateDrive,
+  resolveSideGateDrive,
+} from '../../modules/mosSelector/presets';
 import { BoundedParamRow } from './BoundedParamRow';
 
 interface ConfigSidebarProps {
@@ -92,13 +104,52 @@ export function ConfigSidebar({
 }: ConfigSidebarProps) {
   const [showAdvancedWcca, setShowAdvancedWcca] = useState(false);
   const [saveName, setSaveName] = useState('');
+  const [gateDriveTab, setGateDriveTab] = useState<BridgeSide>('HIGH_SIDE');
 
   const isStatic = cfg.topology === 'STATIC_SWITCH';
   const isThreePhase = cfg.topology === 'THREE_PHASE_SVPWM';
   const isHalfBridge = cfg.topology === 'HALF_BRIDGE_SYNC';
+  const isBridge = isHalfBridge || isThreePhase;
   const isSingle = cfg.topology === 'SINGLE_SWITCH';
   const isActivePmos = activeDevice ? isPmosDevice(activeDevice) : false;
   const effVgs = resolveEffectiveVgsBounds(cfg);
+
+  const activeDriveSide: BridgeSide = isBridge ? gateDriveTab : 'HIGH_SIDE';
+  const activeDrive = resolveSideGateDrive(cfg, activeDriveSide);
+  const isAsymDrive = isBridge && hasAsymmetricBridgeGateDrive(cfg);
+
+  const handleSideGateChange = <K extends keyof SideGateDriveParams>(
+    key: K,
+    val: SideGateDriveParams[K],
+  ) => {
+    if (!isBridge) {
+      onChange({ [key]: val });
+      return;
+    }
+    if (activeDriveSide === 'HIGH_SIDE') {
+      onChange({
+        [key]: val,
+        lowSideGateDrive: cfg.lowSideGateDrive ?? extractHighSideGateDrive(cfg),
+      });
+    } else {
+      onChange({
+        lowSideGateDrive: {
+          ...resolveSideGateDrive(cfg, 'LOW_SIDE'),
+          [key]: val,
+        },
+      });
+    }
+  };
+
+  const handleSyncBridgeDrive = () => {
+    if (!isBridge) return;
+    if (activeDriveSide === 'HIGH_SIDE') {
+      onChange({ lowSideGateDrive: undefined });
+    } else {
+      const ls = resolveSideGateDrive(cfg, 'LOW_SIDE');
+      onChange({ ...ls, lowSideGateDrive: undefined });
+    }
+  };
 
   const currentSelectValue = activeSavedConfigId
     ? `saved:${activeSavedConfigId}`
@@ -294,10 +345,10 @@ export function ConfigSidebar({
             </select>
           </div>
 
-          {isHalfBridge && (
+          {isBridge && (
             <div className="flex flex-col gap-1">
               <label htmlFor="cfg_bridgeSide" className="text-[11.5px] font-medium text-fg-secondary">
-                半桥评估管位
+                {isHalfBridge ? '半桥评估管位' : '单管详情评估管位'}
               </label>
               <select
                 id="cfg_bridgeSide"
@@ -305,8 +356,17 @@ export function ConfigSidebar({
                 onChange={(e) => onChange({ bridgeSide: e.target.value as OperatingConfig['bridgeSide'] })}
                 className="w-full rounded-md border border-line-strong bg-elevated px-2.5 py-1.5 text-xs text-fg focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
               >
-                <option value="HIGH_SIDE">高边管（硬开关 + 吸收对管 Qrr）</option>
-                <option value="LOW_SIDE">低边管（同步整流 + 死区体二极管续流）</option>
+                {isHalfBridge ? (
+                  <>
+                    <option value="HIGH_SIDE">高边管（硬开关 + 吸收对管 Qrr）</option>
+                    <option value="LOW_SIDE">低边管（同步整流 + 死区体二极管续流）</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="HIGH_SIDE">上管 HS（整机总损耗按 3×HS + 3×LS 合计）</option>
+                    <option value="LOW_SIDE">下管 LS（整机总损耗按 3×HS + 3×LS 合计）</option>
+                  </>
+                )}
               </select>
             </div>
           )}
@@ -717,46 +777,104 @@ export function ConfigSidebar({
           </div>
         )}
 
+        {!isStatic && isBridge && (
+          <div className="pt-1 border-t border-line space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-fg-secondary">
+                上下管独立驱动参数
+                <span className="ml-1.5 text-[10.5px] font-normal text-fg-muted">
+                  ({isAsymDrive ? '当前独立' : '当前同参'})
+                </span>
+              </span>
+              <button
+                type="button"
+                id="btn_sync_bridge_gate_drive"
+                onClick={handleSyncBridgeDrive}
+                title={
+                  activeDriveSide === 'HIGH_SIDE'
+                    ? '将当前上管驱动参数复制到下管'
+                    : '将当前下管驱动参数复制到上管'
+                }
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-accent hover:bg-hover/70 transition-colors cursor-pointer"
+              >
+                <Copy className="w-3 h-3" aria-hidden="true" />
+                <span>{activeDriveSide === 'HIGH_SIDE' ? '同步到下管' : '同步到上管'}</span>
+              </button>
+            </div>
+            <div
+              role="tablist"
+              aria-label="上下管独立栅极驱动参数切换"
+              className="grid grid-cols-2 gap-1 p-0.5 bg-well rounded-md border border-line"
+            >
+              {(
+                [
+                  ['HIGH_SIDE', '上管 HS'],
+                  ['LOW_SIDE', '下管 LS'],
+                ] as const
+              ).map(([side, label]) => {
+                const active = activeDriveSide === side;
+                return (
+                  <button
+                    key={side}
+                    type="button"
+                    role="tab"
+                    id={`tab_gate_drive_${side.toLowerCase()}`}
+                    aria-selected={active}
+                    onClick={() => setGateDriveTab(side)}
+                    className={`px-2 py-1 text-[11.5px] font-medium rounded-sm transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-elevated text-fg font-semibold border border-line-strong'
+                        : 'text-fg-secondary hover:text-fg border border-transparent'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {!isStatic && (cfg.driveMode === 'CC' ? (
           <div className="space-y-3">
             <BoundedParamRow
-              idPrefix="cfg_iSource"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_iSource' : 'cfg_iSource'}
               label="拉电流 I_source"
               unit="mA"
               step="any"
               minBound={0}
               hint="支持任意大于等于 0 的数值（含小数），无步进或下限锁定"
-              value={cfg.iSourceMa}
-              onChange={(iSourceMa) => onChange({ iSourceMa })}
+              value={activeDrive.iSourceMa}
+              onChange={(v) => handleSideGateChange('iSourceMa', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_iSink"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_iSink' : 'cfg_iSink'}
               label="灌电流 I_sink"
               unit="mA"
               step="any"
               minBound={0}
               hint="支持任意大于等于 0 的数值（含小数），无步进或下限锁定"
-              value={cfg.iSinkMa}
-              onChange={(iSinkMa) => onChange({ iSinkMa })}
+              value={activeDrive.iSinkMa}
+              onChange={(v) => handleSideGateChange('iSinkMa', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_rgExtCC"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rgExtCC' : 'cfg_rgExtCC'}
               label="外置栅极电阻 Rg"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rgExtCC}
-              onChange={(rgExtCC) => onChange({ rgExtCC })}
+              value={activeDrive.rgExtCC}
+              onChange={(v) => handleSideGateChange('rgExtCC', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_rPdCC"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rPdCC' : 'cfg_rPdCC'}
               label="关断保持 R_pd"
               hint="仅用于米勒误导通校核"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rPdCC}
-              onChange={(rPdCC) => onChange({ rPdCC })}
+              value={activeDrive.rPdCC}
+              onChange={(v) => handleSideGateChange('rPdCC', v)}
             />
             <p className="text-[11px] leading-relaxed text-fg-muted">
               假设 VCP 余量足够，充电按设定拉电流。放电取 I_sink 与 Vgs(t)/(Rg_ext + Rg_int) 中较小值。R_pd 仅用于关断保持时的米勒校核。
@@ -765,40 +883,40 @@ export function ConfigSidebar({
         ) : (
           <div className="space-y-3">
             <BoundedParamRow
-              idPrefix="cfg_rgOn"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rgOn' : 'cfg_rgOn'}
               label="外部开通电阻 Rg_on"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rgOn}
-              onChange={(rgOn) => onChange({ rgOn })}
+              value={activeDrive.rgOn}
+              onChange={(v) => handleSideGateChange('rgOn', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_rgOff"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rgOff' : 'cfg_rgOff'}
               label="外部关断电阻 Rg_off"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rgOff}
-              onChange={(rgOff) => onChange({ rgOff })}
+              value={activeDrive.rgOff}
+              onChange={(v) => handleSideGateChange('rgOff', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_rDrvOn"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rDrvOn' : 'cfg_rDrvOn'}
               label="预驱拉电阻 Rdrv_on"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rDrvOn}
-              onChange={(rDrvOn) => onChange({ rDrvOn })}
+              value={activeDrive.rDrvOn}
+              onChange={(v) => handleSideGateChange('rDrvOn', v)}
             />
             <BoundedParamRow
-              idPrefix="cfg_rDrvOff"
+              idPrefix={activeDriveSide === 'LOW_SIDE' ? 'cfg_ls_rDrvOff' : 'cfg_rDrvOff'}
               label="预驱灌电阻 Rdrv_off"
               unit="Ω"
               step="any"
               minBound={0}
-              value={cfg.rDrvOff}
-              onChange={(rDrvOff) => onChange({ rDrvOff })}
+              value={activeDrive.rDrvOff}
+              onChange={(v) => handleSideGateChange('rDrvOff', v)}
             />
           </div>
         ))}

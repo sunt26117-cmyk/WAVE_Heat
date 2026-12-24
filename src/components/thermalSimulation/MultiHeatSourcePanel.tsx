@@ -47,6 +47,7 @@ import {
   type ThermalTopologyId,
 } from '../../contracts/thermalContracts';
 import {
+  buildMultiMosBatchScopeTab,
   buildThermalResultScopeTab,
   createDefaultCoupledRcModel,
   createReference4MosMatrixModel,
@@ -58,6 +59,7 @@ import {
   serializeThermalProject,
   thermalSimHub,
   validateThermalJob,
+  type MultiMosBatchSimulationResult,
 } from '../../integration';
 import { PackageRcModal } from './PackageRcModal';
 
@@ -69,7 +71,18 @@ export interface MultiHeatSourcePanelProps {
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
-const TRACE_COLORS = ['#22d3ee', '#f59e0b', '#34d399', '#f472b6', '#a78bfa', '#fb7185'];
+const TRACE_COLORS = ['#22d3ee', '#f59e0b', '#34d399', '#f472b6', '#a78bfa', '#fb7185', '#38bdf8', '#facc15'];
+const POSITION_DASHES: Array<string | undefined> = [
+  undefined,
+  '7 3',
+  '3 2.5',
+  '9 3 2 3',
+  '2 2',
+  '12 3 3 3',
+  '5 2 2 2 2 2',
+  '10 4',
+];
+const POSITION_STYLE_LABELS = ['实线', '长虚线', '短虚线', '点划线', '密点线', '双点划', '短点划', '宽虚线'];
 
 function createDefaultStages(
   sourceIds: readonly ThermalSourceId[],
@@ -347,6 +360,288 @@ function renderDualSvgCharts(result: ThermalResult, isJunctionPlaneOnly = false)
   );
 }
 
+function renderMultiMosBatchCharts(
+  batch: MultiMosBatchSimulationResult,
+  isJunctionPlaneOnly: boolean,
+  hiddenMosIds: Set<string>,
+  onToggleMos: (id: string) => void,
+  focusPosId: ThermalSourceId | 'ALL',
+  onChangeFocusPos: (pos: ThermalSourceId | 'ALL') => void,
+) {
+  const validRuns = batch.runs.filter((r) => r.result.valid);
+  if (validRuns.length === 0) return null;
+  const visibleRuns = validRuns.filter((r) => !hiddenMosIds.has(r.candidateId));
+  const activeRuns = visibleRuns.length > 0 ? visibleRuns : validRuns;
+  const sourceIds = validRuns[0].result.sourceIds;
+  const visiblePosIds = focusPosId === 'ALL' ? sourceIds : sourceIds.filter((s) => s === focusPosId);
+
+  const W = 720;
+  const H1 = 210;
+  const H2 = 135;
+  const padL = 48;
+  const padR = 16;
+  const padT = 14;
+  const padB = 24;
+
+  let tMin = Infinity;
+  let tMax = -Infinity;
+  let yTMin = Infinity;
+  let yTMax = -Infinity;
+  let yPMax = 0.5;
+  let hasAnyJunction = false;
+
+  for (const run of activeRuns) {
+    const res = run.result;
+    if (res.timeSec.length >= 2) {
+      tMin = Math.min(tMin, res.timeSec[0]);
+      tMax = Math.max(tMax, res.timeSec[res.timeSec.length - 1]);
+    }
+    yTMin = Math.min(yTMin, res.tAmbC);
+    yTMax = Math.max(yTMax, res.tAmbC + 10);
+    for (const sid of visiblePosIds) {
+      const jArr = res.tJSeriesC[sid];
+      const pArr = res.tPadSeriesC[sid];
+      const tempArr = jArr ?? pArr;
+      if (jArr) hasAnyJunction = true;
+      if (tempArr) {
+        for (let k = 0; k < tempArr.length; k++) {
+          if (tempArr[k] < yTMin) yTMin = tempArr[k];
+          if (tempArr[k] > yTMax) yTMax = tempArr[k];
+        }
+      }
+      const pw = res.powerSeriesW[sid];
+      if (pw) {
+        for (let k = 0; k < pw.length; k++) {
+          if (pw[k] > yPMax) yPMax = pw[k];
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+    tMin = 0;
+    tMax = 1;
+  }
+  const yTSpan = Math.max(5, yTMax - yTMin);
+  yTMin = Math.floor(yTMin - yTSpan * 0.05);
+  yTMax = Math.ceil(yTMax + yTSpan * 0.08);
+  yPMax *= 1.14;
+
+  const mapX = (t: number) => padL + ((t - tMin) / Math.max(1e-12, tMax - tMin)) * (W - padL - padR);
+  const mapYT = (v: number) =>
+    padT + (1 - (v - yTMin) / Math.max(1e-6, yTMax - yTMin)) * (H1 - padT - padB);
+  const mapYP = (v: number) => padT + (1 - v / Math.max(1e-6, yPMax)) * (H2 - padT - padB);
+
+  const buildPolyline = (timeSec: Float64Array, ys: Float64Array, mapY: (v: number) => number): string => {
+    const stride = Math.max(1, Math.floor(timeSec.length / 400));
+    const pts: string[] = [];
+    for (let i = 0; i < timeSec.length; i += stride) {
+      pts.push(`${mapX(timeSec[i]).toFixed(1)},${mapY(ys[i]).toFixed(1)}`);
+    }
+    const last = timeSec.length - 1;
+    if (last >= 0 && last % stride !== 0) {
+      pts.push(`${mapX(timeSec[last]).toFixed(1)},${mapY(ys[last]).toFixed(1)}`);
+    }
+    return pts.join(' ');
+  };
+
+  const tTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => tMin + f * (tMax - tMin));
+  const yTTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => yTMin + f * (yTMax - yTMin));
+  const yPTicks = [0, 0.5, 1].map((f) => f * yPMax);
+  const sweptSet = new Set(batch.sweptSourceIds);
+
+  return (
+    <div className="space-y-2">
+      {/* MOS Color Legend (same color = same MOS across all positions) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono px-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-fg-muted font-sans">MOS 配色（同 MOS 全管位同色，点击显隐）：</span>
+          {validRuns.map((run) => {
+            const hidden = hiddenMosIds.has(run.candidateId);
+            const name = run.devicePartNumber || run.label;
+            return (
+              <button
+                key={run.candidateId}
+                type="button"
+                onClick={() => onToggleMos(run.candidateId)}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xs border cursor-pointer transition-opacity ${
+                  hidden
+                    ? 'bg-panel border-line text-fg-muted opacity-45 line-through'
+                    : 'bg-panel border-line-strong text-fg'
+                }`}
+              >
+                <span className="inline-block w-3 h-1.5 rounded-[1px]" style={{ backgroundColor: run.color }} />
+                <span>{name}</span>
+                <span className="text-[9.5px] text-fg-muted">{run.result.hotspotTempC.toFixed(1)}°C</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Position Dash Legend & Filter */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-fg-secondary px-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-fg-muted font-sans">管位线型筛选：</span>
+          <button
+            type="button"
+            onClick={() => onChangeFocusPos('ALL')}
+            className={`px-1.5 py-0.5 rounded-xs border cursor-pointer ${
+              focusPosId === 'ALL'
+                ? 'bg-accent text-accent-fg border-accent font-semibold'
+                : 'bg-panel border-line text-fg-secondary hover:text-fg'
+            }`}
+          >
+            全部 ({sourceIds.length})
+          </button>
+          {sourceIds.map((sid, idx) => {
+            const isFixed = !sweptSet.has(sid);
+            const styleLabel = POSITION_STYLE_LABELS[idx % POSITION_STYLE_LABELS.length];
+            return (
+              <button
+                key={sid}
+                type="button"
+                onClick={() => onChangeFocusPos(focusPosId === sid ? 'ALL' : sid)}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border cursor-pointer ${
+                  focusPosId === sid
+                    ? 'bg-accent text-accent-fg border-accent font-semibold'
+                    : 'bg-panel border-line text-fg-secondary hover:text-fg'
+                }`}
+              >
+                <span>{sid}</span>
+                <span className="text-[9px] opacity-75">
+                  {styleLabel}
+                  {isFixed ? '·固定W' : ''}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <span className="text-fg-muted">
+          {isJunctionPlaneOnly
+            ? '曲线 = 结温 Tj'
+            : hasAnyJunction
+              ? '曲线 = 结温 Tj（无封装位显示 Tpad）'
+              : '曲线 = 焊盘 Tpad'}
+        </span>
+      </div>
+
+      <div className="bg-stage border border-line rounded-xs p-1.5">
+        <div className="text-[10px] font-mono text-fg-muted px-1 mb-0.5">
+          多 MOS 对比温升响应曲线 (°C) vs 时间 (s) — 同色为同一 MOS 的各管位波形
+        </div>
+        <svg viewBox={`0 0 ${W} ${H1}`} className="w-full h-[210px] block">
+          {yTTicks.map((val, idx) => {
+            const y = mapYT(val);
+            return (
+              <g key={idx}>
+                <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="currentColor" strokeOpacity={0.12} strokeDasharray="3 3" />
+                <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {val.toFixed(0)}°
+                </text>
+              </g>
+            );
+          })}
+          {tTicks.map((tv, idx) => {
+            const x = mapX(tv);
+            return (
+              <g key={idx}>
+                <line x1={x} y1={padT} x2={x} y2={H1 - padB} stroke="currentColor" strokeOpacity={0.08} />
+                <text x={x} y={H1 - 6} textAnchor="middle" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {tv.toFixed(1)}s
+                </text>
+              </g>
+            );
+          })}
+          {activeRuns.map((run) => {
+            const res = run.result;
+            return (
+              <g key={run.candidateId}>
+                {visiblePosIds.map((sid) => {
+                  const posIdx = sourceIds.indexOf(sid);
+                  const arr = res.tJSeriesC[sid] ?? res.tPadSeriesC[sid];
+                  if (!arr || res.timeSec.length < 2) return null;
+                  const dash = POSITION_DASHES[posIdx % POSITION_DASHES.length];
+                  return (
+                    <polyline
+                      key={`${run.candidateId}_${sid}`}
+                      fill="none"
+                      stroke={run.color}
+                      strokeWidth={posIdx === 0 || focusPosId === sid ? 2.1 : 1.55}
+                      strokeDasharray={dash}
+                      strokeOpacity={posIdx === 0 || focusPosId === sid ? 0.96 : 0.82}
+                      points={buildPolyline(res.timeSec, arr, mapYT)}
+                    >
+                      <title>{`${run.devicePartNumber || run.label} · ${sid}`}</title>
+                    </polyline>
+                  );
+                })}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      <div className="bg-stage border border-line rounded-xs p-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-fg-muted px-1 mb-0.5">
+          <span>多 MOS 对比实时功耗注入 P(t) (W) — 手动固定功耗管位在各 MOS 曲线中完全重合</span>
+          {batch.fixedSourceIds.length > 0 && (
+            <span className="text-fg-secondary">
+              固定功耗位：{batch.fixedSourceIds.join(', ')}
+            </span>
+          )}
+        </div>
+        <svg viewBox={`0 0 ${W} ${H2}`} className="w-full h-[135px] block">
+          {yPTicks.map((val, idx) => {
+            const y = mapYP(val);
+            return (
+              <g key={idx}>
+                <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="currentColor" strokeOpacity={0.12} strokeDasharray="3 3" />
+                <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                  {val.toFixed(1)}W
+                </text>
+              </g>
+            );
+          })}
+          {tTicks.map((tv, idx) => {
+            const x = mapX(tv);
+            return (
+              <text key={idx} x={x} y={H2 - 6} textAnchor="middle" fontSize="9.5" fill="currentColor" fillOpacity={0.6} fontFamily="monospace">
+                {tv.toFixed(1)}s
+              </text>
+            );
+          })}
+          {activeRuns.map((run) => {
+            const res = run.result;
+            return (
+              <g key={`p_${run.candidateId}`}>
+                {visiblePosIds.map((sid) => {
+                  const posIdx = sourceIds.indexOf(sid);
+                  const py = res.powerSeriesW[sid];
+                  if (!py || res.timeSec.length < 2) return null;
+                  const dash = POSITION_DASHES[posIdx % POSITION_DASHES.length];
+                  return (
+                    <polyline
+                      key={`p_${run.candidateId}_${sid}`}
+                      fill="none"
+                      stroke={run.color}
+                      strokeWidth={1.65}
+                      strokeDasharray={dash}
+                      strokeOpacity={0.88}
+                      points={buildPolyline(res.timeSec, py, mapYP)}
+                    >
+                      <title>{`${run.devicePartNumber || run.label} · ${sid} P(t)`}</title>
+                    </polyline>
+                  );
+                })}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+}
+
 export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   getActiveScopeTab,
   getDynoHandoffState,
@@ -376,11 +671,22 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
         // Keep user-authored tasks and board data. A missing model must fail
         // validation until the user rebinds or explicitly chooses fixed watts.
         setBulkPowerModelId(''); setResult(null);
+        setMultiMosCompareEnabled(false);
         onNotify('已切换工程，原功率快照已隔离，请核对功率绑定、板级任务和封装。','warn');
       }
       setPowerModels(snap.powerModels);
       setExtractedRcSlots(snap.extractedRcSlots);
       setLatestDynoOp(snap.latestDynoOperatingPoint);
+      if (snap.powerPushSeq !== lastSeenPushSeqRef.current) {
+        lastSeenPushSeqRef.current = snap.powerPushSeq;
+        if (snap.lastPowerPushKind === 'batch' && snap.lastPowerBatchModelIds.length >= 2) {
+          setSelectedCompareModelIds(snap.lastPowerBatchModelIds);
+          setMultiMosCompareEnabled(true);
+        } else {
+          // One-by-one single MOS push: never hijack per-position mixed-MOS simulation.
+          setMultiMosCompareEnabled(false);
+        }
+      }
     });
   }, []);
 
@@ -436,6 +742,23 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   const [allocation,setAllocation]=useState<import('../../integration/reconciliation').ScopeAllocation>('mapped');
   const [powerChannel,setPowerChannel]=useState('');
   const [result, setResult] = useState<ThermalResult | null>(null);
+  const [batchResult, setBatchResult] = useState<MultiMosBatchSimulationResult | null>(null);
+  const [batchHiddenMosIds, setBatchHiddenMosIds] = useState<Set<string>>(() => new Set());
+  const [batchFocusPosId, setBatchFocusPosId] = useState<ThermalSourceId | 'ALL'>('ALL');
+  const [multiMosCompareEnabled, setMultiMosCompareEnabled] = useState<boolean>(() => {
+    const s = thermalSimHub.getSnapshot();
+    return s.lastPowerPushKind === 'batch' && s.lastPowerBatchModelIds.length >= 2;
+  });
+  const [selectedCompareModelIds, setSelectedCompareModelIds] = useState<string[]>(() => {
+    const s = thermalSimHub.getSnapshot();
+    return s.lastPowerPushKind === 'batch' && s.lastPowerBatchModelIds.length >= 2
+      ? s.lastPowerBatchModelIds
+      : s.powerModels.map((m) => m.id);
+  });
+  const lastSeenPushSeqRef = useRef<number>(thermalSimHub.getSnapshot().powerPushSeq);
+  const prevPowerModelIdsRef = useRef<string[]>(
+    thermalSimHub.getSnapshot().powerModels.map((m) => m.id),
+  );
   const [solveMs, setSolveMs] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -457,7 +780,25 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     if (powerModels.length > 0 && (!bulkPowerModelId || !powerModels.some((m) => m.id === bulkPowerModelId))) {
       setBulkPowerModelId(powerModels[0].id);
     }
+    const prevIds = new Set(prevPowerModelIdsRef.current);
+    const currentIds = powerModels.map((m) => m.id);
+    const newlyAdded = currentIds.filter((id) => !prevIds.has(id));
+    setSelectedCompareModelIds((prev) => {
+      const kept = prev.filter((id) => currentIds.includes(id));
+      const merged = [...kept, ...newlyAdded.filter((id) => !kept.includes(id))];
+      return merged.length > 0 ? merged : currentIds;
+    });
+    if (currentIds.length < 2) {
+      setMultiMosCompareEnabled(false);
+    }
+    prevPowerModelIdsRef.current = currentIds;
   }, [powerModels, bulkPowerModelId]);
+
+  const activeCompareModels = useMemo(
+    () => powerModels.filter((m) => selectedCompareModelIds.includes(m.id)),
+    [powerModels, selectedCompareModelIds],
+  );
+  const isMultiMosBatchActive = multiMosCompareEnabled && activeCompareModels.length >= 2;
 
   const effectiveMode: 'transient' | 'steady' =
     modelKind === 'steady_matrix' ? 'steady' : mode;
@@ -467,12 +808,15 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   React.useLayoutEffect(()=>{
     cancel();
     setResult(null);
+    setBatchResult(null);
+    setBatchHiddenMosIds(new Set());
+    setBatchFocusPosId('ALL');
     setCompareResult(null);
     setAllowablePowerRes(null);
     setAllowableDurRes(null);
     setErrorMsg(null);
   },[activeModel, packageModels, powerBindings, powerModels, stages, effectiveMode,
-    tAmbC, cycles, enableElectroThermalFeedback, tempLimitsC]);
+    tAmbC, cycles, enableElectroThermalFeedback, tempLimitsC, multiMosCompareEnabled, selectedCompareModelIds]);
   React.useLayoutEffect(()=>{cancel();setAllowablePowerRes(null); setAllowableDurRes(null);},[targetLimitC,cancel]);
 
   const activatePaths=(model:StepResponseThermalModel)=>{
@@ -648,7 +992,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     setErrorMsg(null);
     onNotify(
       hadSlots || hadMatrixPaths
-        ? '已清除来自「1. 热阻」页推送的实测 RC 模型与矩阵路径。'
+        ? '已清除来自「1. 热阻反演」页推送的实测 RC 模型与矩阵路径。'
         : '已重置热阻推送缓存。',
       'info',
     );
@@ -660,8 +1004,9 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
     setBulkPowerModelId('');
     setCompareResult(null);
     setResult(null);
+    setBatchResult(null);
     setErrorMsg(null);
-    onNotify('已清除来自「4. 损耗」/「MOS 选型台」推送的全部 P(T) 功耗模型并恢复固定功耗输入。', 'info');
+    onNotify('已清除来自「4. 多温损耗建模」/「MOS 选型台」推送的全部 P(T) 功耗模型并恢复固定功耗输入。', 'info');
   };
 
   const handleRemoveSinglePowerModel = (modelId: string) => {
@@ -755,8 +1100,47 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
 
   const handleRunSimulation = async () => {
     setResult(null);
+    setBatchResult(null);
     setErrorMsg(null);
     const job = buildCurrentThermalJob('job');
+    const sweptSourceIds = sourceIds.filter((id) => Boolean(powerBindings[id]));
+
+    if (isMultiMosBatchActive && sweptSourceIds.length > 0) {
+      const candidates = activeCompareModels.map((m, idx) => ({
+        id: m.id,
+        label: m.name,
+        devicePartNumber: m.devicePartNumber,
+        color: TRACE_COLORS[idx % TRACE_COLORS.length],
+        powerModel: m,
+      }));
+      const t0 = performance.now();
+      const reply = await run({
+        kind: 'batch_simulate',
+        job,
+        candidates,
+        sweptSourceIds,
+      });
+      if (reply?.kind !== 'batch_simulate') return;
+      const batch = reply.data;
+      setSolveMs(performance.now() - t0);
+      if (!batch.valid) {
+        const msg = batch.errors.join('；') || '多 MOS 批量热仿真失败';
+        setErrorMsg(msg);
+        onNotify(`多 MOS 仿真失败：${msg}`, 'error');
+        return;
+      }
+      setBatchResult(batch);
+      const okCount = batch.runs.filter((r) => r.result.valid).length;
+      const fixedNote =
+        batch.fixedSourceIds.length > 0
+          ? ` · 固定功耗位 ${batch.fixedSourceIds.join('/')} 保持一致`
+          : '';
+      onNotify(
+        `已完成 ${okCount}/${batch.runs.length} 颗 MOS × ${sourceIds.length} 管位多热源对比（替换位 ${batch.sweptSourceIds.join('/')}${fixedNote}）。`,
+        batch.warnings.length > 0 ? 'warn' : 'info',
+      );
+      return;
+    }
 
     const validation = validateThermalJob(job);
     if (!validation.valid) {
@@ -941,7 +1325,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
       // old candidates with an unrelated board using a similar condition.
       thermalSimHub.beginProject();
       if (proj.savedPowerModels && proj.savedPowerModels.length > 0) {
-        thermalSimHub.pushPowerModelsBatch(proj.savedPowerModels);
+        thermalSimHub.pushPowerModelsBatch(proj.savedPowerModels, { triggerCompare: false });
       }
       setAllocation('mapped');
       // Refresh other model types too, to avoid retaining the previous topology.
@@ -1050,6 +1434,15 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
   };
 
   const handlePushToScope = () => {
+    if (batchResult && batchResult.valid) {
+      const tab = buildMultiMosBatchScopeTab(batchResult);
+      onPushTabToScope(tab);
+      onNotify(
+        `已推送 ${Object.keys(tab.channels).length} 条多 MOS 对比波形（同 MOS 各管位同色）至示波器新标签页「${tab.fileName}」。`,
+        'info',
+      );
+      return;
+    }
     if (!result) {
       onNotify('请先运行热仿真计算。', 'warn');
       return;
@@ -1197,7 +1590,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             <button
               type="button"
               onClick={handlePushToScope}
-              disabled={!result || busy}
+              disabled={(!result && !batchResult) || busy}
               className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-950/60 hover:bg-emerald-900/70 disabled:opacity-40 border border-emerald-600/60 text-emerald-200 rounded-xs text-[11.5px] font-medium cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
             >
               <ArrowUpRight className="w-3.5 h-3.5" />
@@ -1383,7 +1776,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                   type="button"
                   disabled={!hasThermalPush}
                   onClick={handleClearThermalRcPush}
-                  title="一键清除来自「1. 热阻」页推送的 RC 槽位与独立矩阵热路径"
+                  title="一键清除来自「1. 热阻反演」页推送的 RC 槽位与独立矩阵热路径"
                   className="inline-flex items-center gap-1 px-2 py-0.5 bg-well hover:bg-hover border border-line rounded-xs text-[11px] text-fg-secondary hover:text-rose-400 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -1399,7 +1792,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                   type="button"
                   disabled={!hasPowerPush}
                   onClick={handleClearPowerModelPush}
-                  title="一键清除来自「4. 损耗」页或「MOS 选型台」推送的全部 P(T) 功耗模型并解绑"
+                  title="一键清除来自「4. 多温损耗建模」页或「MOS 选型台」推送的全部 P(T) 功耗模型并解绑"
                   className="inline-flex items-center gap-1 px-2 py-0.5 bg-well hover:bg-hover border border-line rounded-xs text-[11px] text-fg-secondary hover:text-rose-400 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -1448,7 +1841,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
               <div className="bg-panel border border-line rounded-xs p-2 space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[10.5px] font-semibold text-emerald-300">
-                    来自「1. 热阻」页反演的实测 RC 模型（{extractedRcSlots.length} 个可用）
+                    来自「1. 热阻反演」页反演的实测 RC 模型（{extractedRcSlots.length} 个可用）
                   </span>
                   <div className="flex items-center gap-1.5 text-[10px] font-mono">
                     <span className="text-fg-muted">单管填入目标：</span>
@@ -1476,7 +1869,7 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                 </div>
                 {extractedRcSlots.length === 0 ? (
                   <p className="text-[11px] text-fg-muted leading-relaxed">
-                    暂无从热阻页送入的 RC 模型。请在「1. 热阻」页运行反演后点击「填入耦合 RC 焊盘」，当前默认使用内置实测级 PCB 耦合 RC 网络。
+                    暂无从热阻页送入的 RC 模型。请在「1. 热阻反演」页运行反演后点击「填入耦合 RC 焊盘」，当前默认使用内置实测级 PCB 耦合 RC 网络。
                   </p>
                 ) : (
                   <div className="space-y-1">
@@ -1722,38 +2115,124 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
             </div>
 
             {powerModels.length > 0 ? (
-              <div className="flex items-center gap-1.5 bg-panel border border-line rounded-xs p-1.5">
-                <select
-                  value={bulkPowerModelId}
-                  onChange={(e) => setBulkPowerModelId(e.target.value)}
-                  className="flex-1 min-w-0 bg-well border border-line rounded-xs px-1.5 py-1 text-[11px] font-mono text-fg"
-                >
-                  {powerModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} ({evaluatePowerAtTemp(m, 25).powerW.toFixed(2)}W@25°C → {evaluatePowerAtTemp(m, 125).powerW.toFixed(2)}W@125°C)
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={handleBindPowerToAll}
-                  className="px-2.5 py-1 bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/60 text-cyan-200 rounded-xs text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
-                >
-                  一键绑定全部
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleRemoveSinglePowerModel(bulkPowerModelId)}
-                  title="删除当前选中的这一条 P(T) 模型"
-                  aria-label="删除当前选中的 P(T) 模型"
-                  className="p-1 bg-well hover:bg-hover border border-line text-fg-muted hover:text-rose-400 rounded-xs cursor-pointer shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 bg-panel border border-line rounded-xs p-1.5">
+                  <select
+                    value={bulkPowerModelId}
+                    onChange={(e) => setBulkPowerModelId(e.target.value)}
+                    className="flex-1 min-w-0 bg-well border border-line rounded-xs px-1.5 py-1 text-[11px] font-mono text-fg"
+                  >
+                    {powerModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({evaluatePowerAtTemp(m, 25).powerW.toFixed(2)}W@25°C → {evaluatePowerAtTemp(m, 125).powerW.toFixed(2)}W@125°C)
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleBindPowerToAll}
+                    className="px-2.5 py-1 bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/60 text-cyan-200 rounded-xs text-[11px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    {isMultiMosBatchActive ? `全管位绑对比组 (${activeCompareModels.length})` : '一键绑定全部'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSinglePowerModel(bulkPowerModelId)}
+                    title="删除当前选中的这一条 P(T) 模型"
+                    aria-label="删除当前选中的 P(T) 模型"
+                    className="p-1 bg-well hover:bg-hover border border-line text-fg-muted hover:text-rose-400 rounded-xs cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {powerModels.length >= 2 && (
+                  <div className="bg-panel border border-cyan-600/40 rounded-xs p-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-cyan-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={multiMosCompareEnabled}
+                          onChange={(e) => setMultiMosCompareEnabled(e.target.checked)}
+                          className="accent-cyan-400 cursor-pointer"
+                        />
+                        <span>多 MOS 同步对比（已选 {activeCompareModels.length}/{powerModels.length} 颗）</span>
+                      </label>
+                      <div className="flex items-center gap-1 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCompareModelIds(powerModels.map((m) => m.id))}
+                          className="px-1.5 py-0.5 bg-well hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
+                        >
+                          全选
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCompareModelIds(powerModels[0] ? [powerModels[0].id] : [])}
+                          className="px-1.5 py-0.5 bg-well hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
+                        >
+                          仅首颗
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-fg-muted leading-snug">
+                      {multiMosCompareEnabled
+                        ? '已开启多管批量对比：下方任意管位只要选择了推送的 MOS，运行仿真时都会自动仿真已勾选的全部 MOS（同 MOS 各管位同色）；设为「固定功耗」的管位保持不变。'
+                        : '当前为单次同板仿真模式：每个管位按各自选定的 MOS 型号分别计算（适合同板不同位置装不同 MOS）。如需多管同板批量对比，请勾选上方开关。'}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {powerModels.map((m, mIdx) => {
+                        const checked = selectedCompareModelIds.includes(m.id);
+                        const activeIdx = activeCompareModels.findIndex((x) => x.id === m.id);
+                        const color = TRACE_COLORS[(activeIdx >= 0 ? activeIdx : mIdx) % TRACE_COLORS.length];
+                        const shortLabel = m.devicePartNumber || m.name;
+                        return (
+                          <div
+                            key={m.id}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border text-[10px] font-mono ${
+                              checked && multiMosCompareEnabled
+                                ? 'bg-well border-line-strong text-fg'
+                                : 'bg-well/50 border-line text-fg-muted opacity-65'
+                            }`}
+                          >
+                            <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const on = e.target.checked;
+                                  setSelectedCompareModelIds((prev) =>
+                                    on ? [...prev, m.id] : prev.filter((x) => x !== m.id),
+                                  );
+                                }}
+                                className="accent-cyan-400 cursor-pointer"
+                              />
+                              <span
+                                className="inline-block w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: color }}
+                              />
+                              <span className="max-w-[140px] truncate" title={m.name}>
+                                {shortLabel}
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSinglePowerModel(m.id)}
+                              title={`移除 ${m.name}`}
+                              className="text-fg-muted hover:text-rose-400 cursor-pointer"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="bg-panel border border-line rounded-xs px-2.5 py-2 text-[11px] text-fg-secondary leading-relaxed">
-                提示：可在「4. 损耗」页从多温功率波形直提 P(T)，或在「MOS 选型台」点击「送热仿真 P(T)」自动同步到此列表；未绑定时按右侧固定功耗 (W) 求解。
+                提示：可在「4. 多温损耗建模」页提取多温 P(T)，或在「MOS 选型台」点击「送热仿真 P(T)」/「多管送热对比」同步到此列表；未绑定时按右侧固定功耗 (W) 求解。
               </div>
             )}
 
@@ -1902,23 +2381,34 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                         ))}
                       </select>
                     </div>
-                    {boundModel && (
+                    {boundModel ? (
                       <div
                         className={`text-[10.5px] leading-snug ${
-                          boundIsDynamic ? 'text-accent' : 'text-amber-300'
+                          isMultiMosBatchActive ? 'text-cyan-300' : boundIsDynamic ? 'text-accent' : 'text-amber-300'
                         }`}
                       >
-                        {boundIsDynamic ? (
+                        {isMultiMosBatchActive ? (
+                          <span className="font-mono tabular-nums">
+                            多 MOS 对比位：将依次仿真已勾选的 {activeCompareModels.length} 颗 MOS ·{' '}
+                            {enableElectroThermalFeedback ? '实时 Tj 闭环' : '闭环已关'} · 右侧填倍率 (1.0×)
+                          </span>
+                        ) : boundIsDynamic ? (
                           <span className="font-mono tabular-nums">
                             {boundModel.points.length} 温点 · {boundP25.toFixed(2)}W→{boundP125.toFixed(2)}W ·{' '}
                             {enableElectroThermalFeedback ? '已接入实时 Tj 闭环' : '电热闭环已关'} · 右侧填倍率 (1.0×)
                           </span>
                         ) : (
                           <span>
-                            仅 {boundModel.points.length} 个温度点且无温漂斜率，功率不会随 Tj 变化（请在「4. 损耗」页提取多温点）
+                            仅 {boundModel.points.length} 个温度点且无温漂斜率，功率不会随 Tj 变化（请在「4. 多温损耗建模」页提取多温点）
                           </span>
                         )}
                       </div>
+                    ) : (
+                      isMultiMosBatchActive && (
+                        <div className="text-[10px] text-fg-muted leading-snug">
+                          手动固定功耗位：在 {activeCompareModels.length} 颗 MOS 对比仿真中保持同一固定功耗 (W)
+                        </div>
+                      )
                     )}
                   </div>
                 );
@@ -1939,27 +2429,6 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setStages(createDefaultStages(sourceIds, 'pulse_cool'))}
-                  className="px-2 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary font-mono rounded-xs cursor-pointer"
-                >
-                  5s+10s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStages(createDefaultStages(sourceIds, 'feedback_long'))}
-                  className="px-2 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary font-mono rounded-xs cursor-pointer"
-                >
-                  60s+20s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStages(createDefaultStages(sourceIds, 'stall'))}
-                  className="px-2 py-0.5 bg-panel hover:bg-hover border border-line text-fg-secondary rounded-xs cursor-pointer"
-                >
-                  不对称堵转
-                </button>
                 {getActiveScopeTab && (
                   <button
                     type="button"
@@ -2153,7 +2622,166 @@ export const MultiHeatSourcePanel: React.FC<MultiHeatSourcePanelProps> = ({
           </div>
 
           {/* Results Area */}
-          {result ? (
+          {batchResult ? (
+            <div className="space-y-2.5">
+              {batchResult.warnings.length > 0 && (
+                <div className="px-2.5 py-1.5 bg-amber-950/40 border border-amber-600/50 text-amber-200 rounded-sm font-mono text-[10px]">
+                  {batchResult.warnings.join(' | ')}
+                </div>
+              )}
+
+              {/* Multi-MOS KPI Strip */}
+              {(() => {
+                const okRuns = batchResult.runs.filter((r) => r.result.valid);
+                const sorted = [...okRuns].sort((a, b) => a.result.hotspotTempC - b.result.hotspotTempC);
+                const coolest = sorted[0];
+                const hottest = sorted[sorted.length - 1];
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-xs tabular-nums">
+                    <div className="bg-well border border-line rounded-sm px-2.5 py-2">
+                      <div className="font-sans text-[11px] text-fg-muted">对比 MOS / 管位数</div>
+                      <div className="text-cyan-300 font-semibold text-sm mt-0.5">
+                        {okRuns.length} 颗 × {sourceIds.length} 管位
+                      </div>
+                    </div>
+                    <div className="bg-well border border-line rounded-sm px-2.5 py-2">
+                      <div className="font-sans text-[11px] text-fg-muted">最低峰值（最优）</div>
+                      <div className="text-emerald-300 font-semibold text-sm mt-0.5 truncate" title={coolest?.label}>
+                        {coolest ? `${coolest.devicePartNumber || coolest.label} · ${coolest.result.hotspotTempC.toFixed(1)} °C` : '--'}
+                      </div>
+                    </div>
+                    <div className="bg-well border border-line rounded-sm px-2.5 py-2">
+                      <div className="font-sans text-[11px] text-fg-muted">最高峰值（最热）</div>
+                      <div className="text-amber-300 font-semibold text-sm mt-0.5 truncate" title={hottest?.label}>
+                        {hottest ? `${hottest.devicePartNumber || hottest.label} · ${hottest.result.hotspotTempC.toFixed(1)} °C` : '--'}
+                      </div>
+                    </div>
+                    <div className="bg-well border border-line rounded-sm px-2.5 py-2">
+                      <div className="font-sans text-[11px] text-fg-muted">温差 / 计算耗时</div>
+                      <div className="text-fg font-semibold text-sm mt-0.5">
+                        {coolest && hottest
+                          ? `${(hottest.result.hotspotTempC - coolest.result.hotspotTempC).toFixed(1)} K · ${solveMs.toFixed(0)} ms`
+                          : `${solveMs.toFixed(0)} ms`}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Multi-MOS Same-Color-Per-MOS Dual SVG Plots */}
+              {batchResult.runs.some((r) => r.result.valid && r.result.mode === 'transient') && (
+                <div className="bg-well border border-line rounded-sm p-2.5">
+                  {renderMultiMosBatchCharts(
+                    batchResult,
+                    isJunctionPlane,
+                    batchHiddenMosIds,
+                    (id) =>
+                      setBatchHiddenMosIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(id)) next.delete(id);
+                        else next.add(id);
+                        return next;
+                      }),
+                    batchFocusPosId,
+                    setBatchFocusPosId,
+                  )}
+                </div>
+              )}
+
+              {/* Multi-MOS Per-Position Peak Matrix Table */}
+              <div className="bg-well border border-line rounded-sm overflow-hidden">
+                <div className="px-2.5 py-1.5 bg-elevated border-b border-line flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-fg">
+                    多 MOS 各管位峰值温度对比（替换位：{batchResult.sweptSourceIds.join('/')}
+                    {batchResult.fixedSourceIds.length > 0 ? ` · 固定功耗位：${batchResult.fixedSourceIds.join('/')}` : ''}）
+                  </span>
+                  <span className="font-mono text-[10px] text-fg-muted">
+                    Tamb = {tAmbC.toFixed(1)} °C
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left font-mono text-[10.5px] tabular-nums whitespace-nowrap">
+                    <thead className="bg-panel border-b border-line text-fg-muted text-[10px]">
+                      <tr>
+                        <th className="px-2 py-1">MOS 型号</th>
+                        <th className="px-2 py-1 text-right">最热点峰值</th>
+                        {sourceIds.map((sid) => {
+                          const isSwept = batchResult.sweptSourceIds.includes(sid);
+                          return (
+                            <th key={sid} className="px-2 py-1 text-right">
+                              {sid}
+                              <span className="text-[9px] ml-0.5 text-fg-muted">
+                                {isSwept ? '(MOS)' : '(固定)'}
+                              </span>
+                            </th>
+                          );
+                        })}
+                        <th className="px-2 py-1 text-right">最小余量</th>
+                        <th className="px-2 py-1 text-right">总能量(J)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line/60">
+                      {batchResult.runs.map((run) => {
+                        const res = run.result;
+                        const minMargin = res.summaries.reduce<number | null>((acc, s) => {
+                          if (s.minMarginC === null) return acc;
+                          return acc === null ? s.minMarginC : Math.min(acc, s.minMarginC);
+                        }, null);
+                        return (
+                          <tr key={run.candidateId} className="hover:bg-hover/25">
+                            <td className="px-2 py-1 font-semibold text-fg">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span
+                                  className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: run.color }}
+                                />
+                                <span>{run.devicePartNumber || run.label}</span>
+                              </span>
+                              {!res.valid && (
+                                <span className="ml-1.5 text-[9.5px] text-rose-400">
+                                  [{res.errors[0] || '失败'}]
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-1 text-right font-semibold text-amber-300">
+                              {res.valid ? `${res.hotspotSourceId ?? '--'} · ${res.hotspotTempC.toFixed(1)} °C` : '--'}
+                            </td>
+                            {sourceIds.map((sid) => {
+                              const s = res.summaries.find((x) => x.sourceId === sid);
+                              const peak = s ? (s.tJPeakC ?? s.tPadPeakC) : null;
+                              return (
+                                <td key={sid} className="px-2 py-1 text-right text-fg-secondary">
+                                  {res.valid && peak !== null ? `${peak.toFixed(1)} °C` : '--'}
+                                </td>
+                              );
+                            })}
+                            <td
+                              className={`px-2 py-1 text-right font-semibold ${
+                                minMargin === null
+                                  ? 'text-fg-muted'
+                                  : minMargin < 0
+                                    ? 'text-rose-400'
+                                    : 'text-emerald-300'
+                              }`}
+                            >
+                              {!res.valid || minMargin === null
+                                ? '--'
+                                : minMargin >= 0
+                                  ? `+${minMargin.toFixed(1)} °C`
+                                  : `${minMargin.toFixed(1)} °C`}
+                            </td>
+                            <td className="px-2 py-1 text-right text-fg-secondary">
+                              {res.valid ? res.totalInputEnergyJ.toFixed(1) : '--'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : result ? (
             <div className="space-y-2.5">
               {result.thermalRunawayDetected && (
                 <div className="flex items-center gap-2 px-3 py-2 bg-rose-950/70 border border-rose-500/70 text-rose-200 rounded-sm font-mono text-[11px]">

@@ -207,6 +207,7 @@ import {
 import {
   THERMAL_CONTRACTS_SCHEMA_VERSION,
   type DirectPowerWaveResult,
+  type PowerTempModel,
 } from '../contracts/thermalContracts';
 import {
   createPowerTempModel,
@@ -214,6 +215,7 @@ import {
   generateDirectPowerTempSpiceLib,
 } from './thermalSimulation';
 import { thermalSimHub } from '../integration/hub';
+import type { MosSelectorMultiTempImportPayload } from '../integration/mosWccaBridge';
 
 type WorkbenchTabKey = 'deconv' | 'loss' | 'soa' | 'foc' | 'dpt' | 'multisource';
 type DeconvSubPlotKey = 'spectrum' | 'structure' | 'residual';
@@ -425,6 +427,8 @@ export class ThermalWorkbenchController {
   /** Full-range unified snapshot computed strictly by Single-Leg / Loss (NEVER overwritten by DPT). */
   private lastUnifiedSnapshot: UnifiedThermalSnapshot | null = null;
   private lastMultiTempResult: MultiTempUnifiedResult | null = null;
+  /** Optional MOS Selector WCCA multi-temp batch models imported directly into Tab 4. */
+  private importedMosSelectorBatchModels: PowerTempModel[] = [];
   /** Cache key for lastUnifiedSnapshot / lastMultiTempResult to prevent duplicate Single-Leg + Loss calculation. */
   private lastFullRangeFingerprint: string = '';
   /** Scoped DPT snapshot (first 10 pulses in fixed-duty, or 1 electrical cycle in FOC) isolated from Single-Leg/Loss. */
@@ -580,10 +584,7 @@ export class ThermalWorkbenchController {
       const el = document.getElementById(id);
       if (el) el.innerText = txt;
     };
-    setText('dptKpiEon', '--');
-    setText('dptKpiEoff', '--');
     setText('dptKpiQrr', '--');
-    setText('dptKpiEcond', '--');
     setText('dptKpiPonAvg', '均功 --');
     setText('dptKpiPoffAvg', '均功 --');
     setText('dptKpiPrecAvg', '均功 --');
@@ -2746,7 +2747,7 @@ export class ThermalWorkbenchController {
       });
       this.switchTab('multisource');
       this.app.showToast(
-        `已将 ${this.lastDeconv.reducedCauer.length} 阶 Cauer RC (Rth=${this.lastDeconv.totalRthCauer.toFixed(3)} K/W) 送入「6. 多热源仿真」，请在「热耦合矩阵」中一键填入。`,
+        `已将 ${this.lastDeconv.reducedCauer.length} 阶 Cauer RC (Rth=${this.lastDeconv.totalRthCauer.toFixed(3)} K/W) 送入「5. 多热源仿真」，请在「热耦合矩阵」中一键填入。`,
         'info',
       );
     });
@@ -7930,6 +7931,7 @@ export class ThermalWorkbenchController {
       evalDeltaEossUj: this.lastSharedCossEval?.evalDeltaEossUj,
     });
     this.lastMultiTempResult = multiRes;
+    this.importedMosSelectorBatchModels = [];
 
     // Respect explicit LTspice step selection for foreground inspection; use lowest-temp step when viewing "__all__".
     const activeStepKey = getActiveLtspiceStepKey(tab);
@@ -8349,22 +8351,7 @@ export class ThermalWorkbenchController {
       if (el) el.innerText = txt;
     };
     const disp = this.getDisplayedDptEnergies(res);
-    setText(
-      'dptKpiEon',
-      res.hasTurnOn
-        ? this.dptEnergyBasis === 'port'
-          ? `${disp.eOnUj.toFixed(2)} µJ (净 ${res.eOnSansQrrUj.toFixed(1)})`
-          : `${disp.eOnUj.toFixed(2)} µJ [${disp.basisTag}]`
-        : '--'
-    );
-    setText(
-      'dptKpiEoff',
-      res.hasTurnOff
-        ? this.dptEnergyBasis === 'port'
-          ? `${disp.eOffUj.toFixed(2)} µJ`
-          : `${disp.eOffUj.toFixed(2)} µJ [${disp.basisTag}]`
-        : '--'
-    );
+    void disp;
     setText(
       'dptKpiVdsPeak',
       res.hasTurnOff
@@ -8392,7 +8379,7 @@ export class ThermalWorkbenchController {
     setText(
       'dptKpiQrr',
       res.hasTurnOn || (res.isPassiveBodyDiode && (res.iRrPeakA > 0 || res.qRrNc > 0 || res.eRecUj > 0))
-        ? `${res.iRrPeakA.toFixed(1)} A / ${res.qRrNc.toFixed(1)} nC / ${res.eRecUj.toFixed(2)} µJ`
+        ? `${res.iRrPeakA.toFixed(1)} A / ${res.qRrNc.toFixed(1)} nC`
         : '--'
     );
     const offR = res.fRingOffMHz !== null ? `${res.fRingOffMHz.toFixed(1)} MHz` : '--';
@@ -8901,7 +8888,7 @@ export class ThermalWorkbenchController {
     }
 
     this.app.showToast(
-      `纯功率波形直提 P(T) 完成：${res.samples.length} 个波形 → ${extractedModel.points.length} 个温度点，可一键送入「6. 多热源仿真」。`,
+      `纯功率波形直提 P(T) 完成：${res.samples.length} 个波形 → ${extractedModel.points.length} 个温度点，可一键送入「5. 多热源仿真」。`,
       'info',
     );
   }
@@ -8941,12 +8928,68 @@ export class ThermalWorkbenchController {
     }
     this.switchTab('multisource');
     this.app.showToast(
-      `已将「${model.name}」送入「6. 多热源仿真」（并同步波形损耗至 MOS 选型台，待核实来源）。`,
+      `已将「${model.name}」送入「5. 多热源仿真」（并同步波形损耗至 MOS 选型台，待核实来源）。`,
+      'info',
+    );
+  }
+
+  /**
+   * Imports multi-temperature WCCA loss breakdown directly from MOS Selector into Tab 4
+   * (「4. 多温损耗建模」), replacing LTspice `.step temp` manual extraction.
+   */
+  public importMosSelectorMultiTempLoss(payload: MosSelectorMultiTempImportPayload): void {
+    this.lastMultiTempResult = payload.multiTempResult;
+    this.lastUnifiedSnapshot = payload.multiTempResult.lowestSnapshot;
+    this.importedMosSelectorBatchModels = [...payload.powerModels];
+
+    const subcktInp = document.getElementById('thermLossBreakdownLibSubcktInput') as HTMLInputElement | null;
+    if (subcktInp) {
+      const safePart = payload.primaryDeviceName.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'MOS';
+      subcktInp.value = `MOS_LOSS_${safePart}`;
+    }
+
+    const hintEl = document.getElementById('thermLossMultiTempHint');
+    if (hintEl) {
+      const batchNote =
+        payload.powerModels.length > 1
+          ? `（已同时缓存 ${payload.powerModels.length} 颗对比管 P(T)，点下方「发送到多热源仿真」可全部推送）`
+          : '';
+      const waveNote = payload.generatedWaveTab ? ' · 已同步生成多温波形至示波器' : ' · 仅导入多温功耗数据';
+      hintEl.textContent = `已从 MOS 选型台导入「${payload.primaryDeviceName}」${payload.tempGridC.length} 点多温损耗（${payload.conditionLabel}）${waveNote}${batchNote}。`;
+    }
+
+    this.openModal();
+    this.switchTab('loss');
+    this.renderLossMultiTempSummaryCard();
+    this.generateLossBreakdownTempLib(true);
+
+    const waveToast = payload.generatedWaveTab ? '并已生成多温波形推到示波器' : '（未生成波形）';
+    const batchToast =
+      payload.powerModels.length > 1 ? `，共缓存 ${payload.powerModels.length} 颗 MOS 供多热源对比` : '';
+    this.app.showToast(
+      `已将「${payload.primaryDeviceName}」${payload.tempGridC.length} 点多温损耗导入「4. 多温损耗建模」${waveToast}${batchToast}。`,
       'info',
     );
   }
 
   private sendLossBreakdownModelToMultiSim(): void {
+    if (this.importedMosSelectorBatchModels.length > 0) {
+      const batch = [...this.importedMosSelectorBatchModels];
+      if (batch.length >= 2) {
+        thermalSimHub.pushPowerModelsBatch(batch);
+      } else {
+        thermalSimHub.pushPowerModel(batch[0]);
+      }
+      this.switchTab('multisource');
+      this.app.showToast(
+        batch.length >= 2
+          ? `已将选型台多温提取的 ${batch.length} 颗 MOS P(T) 模型批量送入「5. 多热源仿真」。`
+          : `已将「${batch[0].name}」送入「5. 多热源仿真」。`,
+        'info',
+      );
+      return;
+    }
+
     const multiSteps = this.lastMultiTempResult?.steps ?? [];
     const snap = this.lastUnifiedSnapshot;
     const isLow =
@@ -9068,7 +9111,7 @@ export class ThermalWorkbenchController {
     }
     this.switchTab('multisource');
     this.app.showToast(
-      `已将「${model.name}」送入「6. 多热源仿真」（并同步波形损耗至 MOS 选型台，待核实来源）。`,
+      `已将「${model.name}」送入「5. 多热源仿真」（并同步波形损耗至 MOS 选型台，待核实来源）。`,
       'info',
     );
   }
@@ -9287,8 +9330,7 @@ export class ThermalWorkbenchController {
     if (!res) {
       setText('dptKpiPonAvg', '均功 --');
       setText('dptKpiPoffAvg', '均功 --');
-      setText('dptKpiPrecAvg', '均功 --');
-      setText('dptKpiEcond', '--');
+      setText('dptKpiPrecAvg', '恢复均功 --');
       setText('dptKpiPcondAvg', '均功 --');
       return;
     }
@@ -9335,11 +9377,6 @@ export class ThermalWorkbenchController {
     res.eTotalCycleUj = avg.eTotalCycleUj;
     res.pTotalAvgW = avg.pTotalAvgW;
 
-    const basisLabel =
-      avg.avgPeriodSource === 'fsw_override'
-        ? `@ ${(avg.avgFreqHz / 1e3).toFixed(1)} kHz`
-        : `T=${this.formatDptPeriodShort(avg.avgPeriodSec)}`;
-
     setText(
       'dptKpiPonAvg',
       res.hasTurnOn
@@ -9348,24 +9385,18 @@ export class ThermalWorkbenchController {
           ? '门极常闭(无开通)'
           : '均功 --'
     );
-    setText('dptKpiPoffAvg', res.hasTurnOff ? `均功 ${this.formatDptPower(avg.pOffAvgW)} · ${basisLabel}` : '均功 --');
+    setText('dptKpiPoffAvg', res.hasTurnOff ? `均功 ${this.formatDptPower(avg.pOffAvgW)}` : '均功 --');
     setText(
       'dptKpiPrecAvg',
       res.hasTurnOn || (res.isPassiveBodyDiode && avg.pRecAvgW > 0)
         ? `恢复均功 ${this.formatDptPower(avg.pRecAvgW)}`
-        : '均功 --'
+        : '恢复均功 --'
     );
 
     if (res.isPassiveBodyDiode) {
-      setText('dptKpiEcond', `${avg.eDtCycleUj.toFixed(2)} µJ`);
-      setText('dptKpiPcondAvg', `体二极管续流 ${this.formatDptPower(avg.pDtAvgW)} · ${basisLabel}`);
+      setText('dptKpiPcondAvg', `体二极管续流 ${this.formatDptPower(avg.pDtAvgW)}`);
     } else {
-      const condBasisTag =
-        avg.condBasis === 'duty_cycle' && avg.dutyCycleUsed !== null
-          ? `D=${(avg.dutyCycleUsed * 100).toFixed(1)}%`
-          : '实测导通段';
-      setText('dptKpiEcond', `${avg.eCondCycleUj.toFixed(2)} µJ`);
-      setText('dptKpiPcondAvg', `均功 ${this.formatDptPower(avg.pCondAvgW)} · ${condBasisTag}`);
+      setText('dptKpiPcondAvg', `均功 ${this.formatDptPower(avg.pCondAvgW)}`);
     }
 
     this.drawDptCanvas();

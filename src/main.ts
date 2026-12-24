@@ -320,6 +320,17 @@ function ensureMosSelectorMounted(): Promise<void> {
                 });
               });
             },
+            onImportMultiTempLossToThermal: (payload) => {
+              if (payload.generatedWaveTab) {
+                app.addTab(payload.generatedWaveTab);
+              }
+              switchWorkspace('thermal', { skipEnsureOpen: true });
+              requestAnimationFrame(() => {
+                void ensureThermalWorkbench().then((ctrl) => {
+                  ctrl.importMosSelectorMultiTempLoss(payload);
+                });
+              });
+            },
             onNotify: (msg, level = 'info') => app.showToast(msg, level),
           })
         );

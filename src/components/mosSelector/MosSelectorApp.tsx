@@ -2,15 +2,19 @@ import {MeasurementReview} from './MeasurementReview';
 import {edgeOverlay} from '../../integration/edgeOverlay';
 import {deviceExchange,loadLibrary as loadInitialDevices} from '../../integration/deviceExchange';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, CheckCircle2, Download, Flame, Layers, Scale, X } from 'lucide-react';
+import { Activity, AlertTriangle, CheckCircle2, Download, Flame, Layers, Scale, Thermometer, X } from 'lucide-react';
 import type { TabState } from '../../types/models';
 import {
+  buildMultiTempLossBundleFromMosWcca,
+  buildMultiTempScopeTabFromMosWcca,
   buildPowerTempModelFromMosWcca,
+  parseCustomTempGrid,
   previewDynoOperatingPointForMosConfig,
   reconcileMeasuredLossWithWcca,
   thermalSimHub,
   type DynoOperatingPointSnapshot,
   type MeasuredLossSnapshot,
+  type MosSelectorMultiTempImportPayload,
   type PowerTempModel,
 } from '../../integration';
 import type {
@@ -26,6 +30,7 @@ import {
   AUTOMOTIVE_PRESETS,
   DEFAULT_CONFIG,
   DEFAULT_DEVICES,
+  hasAsymmetricBridgeGateDrive,
   normalizeOperatingConfig,
 } from '../../modules/mosSelector/presets';
 import {
@@ -71,6 +76,7 @@ export interface MosSelectorAppProps {
   getActiveScopeTab?: () => TabState | null | undefined;
   onSendTabToScope: (tab: TabState) => void;
   onOpenThermalMultiSource?: () => void;
+  onImportMultiTempLossToThermal?: (payload: MosSelectorMultiTempImportPayload) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -118,6 +124,9 @@ function findMatchingPresetId(cfg: OperatingConfig): string | null {
   if (cfg.singleSwitchLoadType === 'RL' && ['SINGLE_SWITCH', 'HALF_BRIDGE_SYNC'].includes(cfg.topology)) {
     return null;
   }
+  if (hasAsymmetricBridgeGateDrive(cfg)) {
+    return null;
+  }
   for (const preset of AUTOMOTIVE_PRESETS) {
     const c = preset.config;
     const presetVgsMode = c.vgsDriveMode ?? 'MANUAL';
@@ -141,6 +150,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   getActiveScopeTab,
   onSendTabToScope,
   onOpenThermalMultiSource,
+  onImportMultiTempLossToThermal,
   onNotify,
 }) => {
   const [devices, setDevices] = useState<MosfetDevice[]>(loadInitialDevices);
@@ -182,6 +192,11 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
   const [thermalCorner,setThermalCorner]=useState<'typ'|'min'|'max'>('typ');
   const [appliedDynoFp, setAppliedDynoFp] = useState<string | null>(null);
   const [showDynoPreviewModal, setShowDynoPreviewModal] = useState(false);
+  const [showMultiTempModal, setShowMultiTempModal] = useState(false);
+  const [multiTempGridText, setMultiTempGridText] = useState('25, 50, 75, 100, 125, 150');
+  const [multiTempScope, setMultiTempScope] = useState<'active' | 'compare'>('active');
+  const [multiTempUseBypass, setMultiTempUseBypass] = useState(false);
+  const [multiTempGenerateWave, setMultiTempGenerateWave] = useState(false);
   const [checkedLoss,setCheckedLoss]=useState<{key:string;value:MeasuredLossSnapshot}>();
   useEffect(()=>{setCheckedLoss(undefined);},[measuredLossSnap?.id,activeIdx,committedCfg,devices]);
   const [showReconcileCard, setShowReconcileCard] = useState(true);
@@ -299,6 +314,7 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
       ...cfg,
       dynoModulation: undefined,
       vgsDriveMode: 'MANUAL' as const,
+      lowSideGateDrive: undefined,
       ...structuredClone(preset.config),
     };
     const nextSweep = sanitizeSweepRange(preset.sweep);
@@ -661,6 +677,19 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
           </select>
           <button
             type="button"
+            disabled={isDirty || !devices[safeActiveIdx]}
+            onClick={() => {
+              setMultiTempUseBypass(committedCfg.topology === 'STATIC_SWITCH');
+              setShowMultiTempModal(true);
+            }}
+            title="计算 MOSFET 在多个自定义结温下的损耗分项与 Rds(on)，一键导入「4. 多温损耗建模」（可选生成多温波形推到示波器）或直接送入「5. 多热源仿真」"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-emerald-500/60 text-emerald-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <Thermometer className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+            <span>多温提损耗</span>
+          </button>
+          <button
+            type="button"
             disabled={isDirty}
             onClick={() => {
               const dev = devices[safeActiveIdx];
@@ -677,12 +706,12 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
               const model = built.model;
               thermalSimHub.pushPowerModel(model);
               onNotify(
-                `已将 ${dev.meta.part_number} 的 WCCA P(T) 功耗曲线送入「6. 多热源仿真」（${model.points[0].pTotalW.toFixed(2)}W@${model.points[0].tempC}°C → ${model.points[model.points.length - 1].pTotalW.toFixed(2)}W@${model.points[model.points.length - 1].tempC}°C）。`,
+                `已将 ${dev.meta.part_number} 的 WCCA P(T) 功耗曲线送入「5. 多热源仿真」（${model.points[0].pTotalW.toFixed(2)}W@${model.points[0].tempC}°C → ${model.points[model.points.length - 1].pTotalW.toFixed(2)}W@${model.points[model.points.length - 1].tempC}°C）。`,
                 'info',
               );
               onOpenThermalMultiSource?.();
             }}
-            title="将当前选中 MOSFET 的 WCCA 功耗随温度曲线 P(Tj) 一键送入热工作台「6. 多热源仿真」"
+            title="将当前选中 MOSFET 的 WCCA 功耗随温度曲线 P(Tj) 一键送入热工作台「5. 多热源仿真」"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-cyan-600/60 text-cyan-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Flame className="w-3.5 h-3.5 text-amber-300" aria-hidden="true" />
@@ -716,12 +745,12 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
               }
               thermalSimHub.pushPowerModelsBatch(builtModels);
               onNotify(
-                `已将 ${builtModels.length} 颗候选 MOS 的 WCCA P(T) 模型批量送入「6. 多热源仿真」供同板热对比${failed.length ? `（跳过 ${failed.length} 颗无效器件）` : ''}。`,
+                `已将 ${builtModels.length} 颗候选 MOS 的 WCCA P(T) 模型批量送入「5. 多热源仿真」供同板热对比${failed.length ? `（跳过 ${failed.length} 颗无效器件）` : ''}。`,
                 'info',
               );
               onOpenThermalMultiSource?.();
             }}
-            title="将已勾选的多颗对比 MOSFET 的 P(Tj) 曲线批量送入「6. 多热源仿真」，在相同 PCB 热网与 4 阶封装 RC 下对比最高结温"
+            title="将已勾选的多颗对比 MOSFET 的 P(Tj) 曲线批量送入「5. 多热源仿真」，在相同 PCB 热网与 4 阶封装 RC 下对比最高结温"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-elevated hover:bg-hover border border-indigo-500/60 text-indigo-200 rounded-sm text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Layers className="w-3.5 h-3.5 text-indigo-300" aria-hidden="true" />
@@ -1061,6 +1090,341 @@ export const MosSelectorApp: React.FC<MosSelectorAppProps> = ({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>应用到选型工况并重算</span>
                   </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      )}
+      {showMultiTempModal && devices[safeActiveIdx] && (
+        (() => {
+          const activeDev = devices[safeActiveIdx];
+          const parsedTemps = parseCustomTempGrid(multiTempGridText);
+          const previewBundle = buildMultiTempLossBundleFromMosWcca({
+            device: activeDev,
+            cfg: committedCfg,
+            channel: thermalCorner,
+            tempGridC: parsedTemps,
+            useBypass: multiTempUseBypass,
+          });
+          const compareCount = committedCompareIndices.length > 0 ? committedCompareIndices.length : 1;
+
+          const handleExecuteImport = (directToMultiSource: boolean) => {
+            if (parsedTemps.length === 0) {
+              onNotify('请输入至少一个有效结温点（例如 25, 50, 75, 100, 125, 150）。', 'warn');
+              return;
+            }
+            const targetIndices =
+              multiTempScope === 'compare' && committedCompareIndices.length > 0
+                ? committedCompareIndices
+                : [safeActiveIdx];
+
+            const builtBundles: Array<{
+              dev: MosfetDevice;
+              bundle: ReturnType<typeof buildMultiTempLossBundleFromMosWcca>;
+            }> = [];
+            const failed: string[] = [];
+
+            for (const idx of targetIndices) {
+              const dev = devices[idx];
+              if (!dev) continue;
+              const bundle = buildMultiTempLossBundleFromMosWcca({
+                device: dev,
+                cfg: committedCfg,
+                channel: thermalCorner,
+                tempGridC: parsedTemps,
+                useBypass: multiTempUseBypass,
+              });
+              if (bundle.ok && bundle.multiTempResult && bundle.powerModel) {
+                builtBundles.push({ dev, bundle });
+              } else {
+                failed.push(dev.meta.part_number);
+              }
+            }
+
+            if (builtBundles.length === 0) {
+              onNotify(
+                previewBundle.error || '当前工况下未能提取有效多温功耗，请检查驱动/结温配置。',
+                'warn',
+              );
+              return;
+            }
+
+            const primaryEntry =
+              builtBundles.find((item) => item.dev === activeDev) ?? builtBundles[0];
+            const powerModels = builtBundles
+              .map((item) => item.bundle.powerModel!)
+              .filter(Boolean);
+
+            let generatedWaveTab: TabState | undefined;
+            if (multiTempGenerateWave) {
+              const waveRes = buildMultiTempScopeTabFromMosWcca({
+                device: primaryEntry.dev,
+                cfg: committedCfg,
+                channel: thermalCorner,
+                tempGridC: parsedTemps,
+                useBypass: multiTempUseBypass,
+              });
+              if (waveRes.ok && waveRes.tab) {
+                generatedWaveTab = waveRes.tab;
+              } else if (waveRes.error) {
+                onNotify(`多温波形生成失败（仍将继续导入功耗数据）：${waveRes.error}`, 'warn');
+              }
+            }
+
+            setShowMultiTempModal(false);
+
+            if (directToMultiSource) {
+              if (generatedWaveTab) {
+                onSendTabToScope(generatedWaveTab);
+              }
+              if (powerModels.length >= 2) {
+                thermalSimHub.pushPowerModelsBatch(powerModels);
+              } else {
+                thermalSimHub.pushPowerModel(powerModels[0]);
+              }
+              onNotify(
+                `已将 ${powerModels.length} 颗 MOS 的 ${parsedTemps.length} 点多温 P(T) 模型送入「5. 多热源仿真」${failed.length ? `（跳过 ${failed.length} 颗无效器件）` : ''}。`,
+                'info',
+              );
+              onOpenThermalMultiSource?.();
+              return;
+            }
+
+            const payload: MosSelectorMultiTempImportPayload = {
+              primaryDeviceName: primaryEntry.dev.meta.part_number,
+              conditionLabel: primaryEntry.bundle.conditionLabel,
+              tempGridC: parsedTemps,
+              channel: thermalCorner,
+              useBypass: multiTempUseBypass,
+              multiTempResult: primaryEntry.bundle.multiTempResult!,
+              powerModels,
+              generatedWaveTab,
+              warnings: primaryEntry.bundle.warnings,
+            };
+            onImportMultiTempLossToThermal?.(payload);
+          };
+
+          return (
+            <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-surface border border-line rounded-sm shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-line bg-elevated/60">
+                  <div className="flex items-center gap-2">
+                    <Thermometer className="w-4 h-4 text-emerald-400" />
+                    <h3 className="text-sm font-semibold text-fg">
+                      多温度功耗提取 → 导入「4. 多温损耗建模」/「5. 多热源仿真」
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMultiTempModal(false)}
+                    className="p-1 text-fg-muted hover:text-fg cursor-pointer"
+                    aria-label="关闭"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 overflow-y-auto space-y-3 text-xs">
+                  <div className="rounded-xs border border-line bg-panel/60 p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-fg-muted mb-1">提取器件范围</label>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setMultiTempScope('active')}
+                            className={`flex-1 px-2 py-1 rounded-xs border text-[11px] cursor-pointer ${
+                              multiTempScope === 'active'
+                                ? 'bg-emerald-500/20 border-emerald-500/70 text-emerald-200 font-semibold'
+                                : 'bg-surface border-line text-fg-secondary hover:text-fg'
+                            }`}
+                          >
+                            当前管 ({activeDev.meta.part_number})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMultiTempScope('compare')}
+                            className={`px-2 py-1 rounded-xs border text-[11px] cursor-pointer whitespace-nowrap ${
+                              multiTempScope === 'compare'
+                                ? 'bg-indigo-500/20 border-indigo-500/70 text-indigo-200 font-semibold'
+                                : 'bg-surface border-line text-fg-secondary hover:text-fg'
+                            }`}
+                          >
+                            对比管 ({compareCount})
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-fg-muted mb-1">WCCA 角点</label>
+                        <select
+                          value={thermalCorner}
+                          onChange={(e) => setThermalCorner(e.target.value as 'typ' | 'min' | 'max')}
+                          className="w-full bg-surface border border-line rounded-xs px-2 py-1 text-xs text-fg"
+                        >
+                          <option value="typ">Typ 典型值</option>
+                          <option value="max">Max 最劣单管</option>
+                          <option value="min">Min 最小值</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-fg-muted mb-1">工作模式</label>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setMultiTempUseBypass(false)}
+                            disabled={committedCfg.topology === 'STATIC_SWITCH'}
+                            className={`flex-1 px-2 py-1 rounded-xs border text-[11px] cursor-pointer disabled:opacity-40 ${
+                              !multiTempUseBypass
+                                ? 'bg-cyan-500/20 border-cyan-500/70 text-cyan-200 font-semibold'
+                                : 'bg-surface border-line text-fg-secondary'
+                            }`}
+                          >
+                            PWM 开关
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMultiTempUseBypass(true)}
+                            className={`flex-1 px-2 py-1 rounded-xs border text-[11px] cursor-pointer ${
+                              multiTempUseBypass
+                                ? 'bg-amber-500/20 border-amber-500/70 text-amber-200 font-semibold'
+                                : 'bg-surface border-line text-fg-secondary'
+                            }`}
+                          >
+                            100% 直通
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="text-[11px] text-fg-muted">
+                          结温扫描点 (°C，逗号或空格分隔 · 已解析 {parsedTemps.length} 点)
+                        </label>
+                        <div className="flex items-center gap-1">
+                          {[
+                            { label: '标准 6 点', val: '25, 50, 75, 100, 125, 150' },
+                            { label: '车规 4 点', val: '25, 85, 125, 150' },
+                            { label: '宽温 6 点', val: '-40, 25, 85, 125, 150, 175' },
+                          ].map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => setMultiTempGridText(preset.val)}
+                              className="px-1.5 py-0.5 text-[10px] rounded-xs border border-line bg-surface text-fg-secondary hover:text-fg cursor-pointer"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        value={multiTempGridText}
+                        onChange={(e) => setMultiTempGridText(e.target.value)}
+                        placeholder="25, 50, 75, 100, 125, 150"
+                        className="w-full bg-surface border border-line rounded-xs px-2.5 py-1.5 font-mono text-xs text-fg"
+                      />
+                    </div>
+
+                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={multiTempGenerateWave}
+                        onChange={(e) => setMultiTempGenerateWave(e.target.checked)}
+                        className="mt-0.5 accent-cyan-400"
+                      />
+                      <span className="text-[11px] text-fg-secondary leading-relaxed">
+                        <strong className="text-fg">同时生成多温波形推到示波器</strong>
+                        （不勾选时仅导入多温功耗表 / P(Tj) / Rds(on) 曲线与 .lib，无需生成波形；勾选后额外生成包含全部温度步进的示波器标签页，替代 LTspice `.step temp` 提取流程）
+                      </span>
+                    </label>
+                  </div>
+
+                  {previewBundle.ok ? (
+                    <div className="rounded-xs border border-line overflow-x-auto">
+                      <div className="px-3 py-1.5 bg-elevated/50 border-b border-line flex items-center justify-between text-[11px]">
+                        <span className="font-semibold text-fg">
+                          预览：{activeDev.meta.part_number} · {previewBundle.conditionLabel}
+                        </span>
+                        <span className="font-mono text-emerald-300">
+                          {previewBundle.rows[0].pTotalW.toFixed(3)} W @ {previewBundle.rows[0].tjC}°C →{' '}
+                          {previewBundle.rows[previewBundle.rows.length - 1].pTotalW.toFixed(3)} W @{' '}
+                          {previewBundle.rows[previewBundle.rows.length - 1].tjC}°C
+                        </span>
+                      </div>
+                      <table className="w-full text-left border-collapse font-mono text-[11px] tabular-nums">
+                        <thead>
+                          <tr className="border-b border-line text-fg-muted bg-panel/40">
+                            <th className="py-1.5 px-2.5">结温 Tj</th>
+                            <th className="py-1.5 px-2 text-right">导通 (W)</th>
+                            <th className="py-1.5 px-2 text-right">开通 (W)</th>
+                            <th className="py-1.5 px-2 text-right">关断 (W)</th>
+                            <th className="py-1.5 px-2 text-right">死区+Qrr (W)</th>
+                            <th className="py-1.5 px-2 text-right">Coss+门极 (W)</th>
+                            <th className="py-1.5 px-2 text-right font-semibold text-fg">总功耗 (W)</th>
+                            <th className="py-1.5 px-2.5 text-right text-sky-300">Rds(on) (mΩ)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {previewBundle.rows.map((r) => (
+                            <tr key={r.tjC} className="border-b border-line/40">
+                              <td className="py-1 px-2.5 text-amber-200 font-semibold">{r.tjC} °C</td>
+                              <td className="py-1 px-2 text-right">{r.pCondW.toFixed(3)}</td>
+                              <td className="py-1 px-2 text-right text-emerald-300">{r.pTurnOnW.toFixed(3)}</td>
+                              <td className="py-1 px-2 text-right text-rose-300">{r.pTurnOffW.toFixed(3)}</td>
+                              <td className="py-1 px-2 text-right text-amber-300">{r.pFreewheelW.toFixed(3)}</td>
+                              <td className="py-1 px-2 text-right text-fg-secondary">{r.pUnclassifiedW.toFixed(3)}</td>
+                              <td className="py-1 px-2 text-right font-semibold text-fg">{r.pTotalW.toFixed(3)}</td>
+                              <td className="py-1 px-2.5 text-right text-sky-300">{r.rdsOnMohm.toFixed(2)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="rounded-xs border border-amber-500/50 bg-amber-950/30 p-3 text-amber-200 text-xs flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                      <span>{previewBundle.error || '当前结温点无法计算出有效功耗，请调整工况或温度列表。'}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-line bg-elevated/40">
+                  <span className="text-[11px] text-fg-muted">
+                    {multiTempScope === 'compare' && compareCount > 1
+                      ? `主表展示当前管，同时缓存全部 ${compareCount} 颗对比管供多热源仿真对比`
+                      : '导入后可直接导出 SPICE .lib 或一键送入「5. 多热源仿真」'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowMultiTempModal(false)}
+                      className="px-3 py-1.5 text-xs border border-line rounded-sm text-fg-secondary hover:text-fg cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!previewBundle.ok}
+                      onClick={() => handleExecuteImport(true)}
+                      className="px-3 py-1.5 text-xs border border-cyan-500/60 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20 rounded-sm font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      直接送入「5. 多热源仿真」
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!previewBundle.ok}
+                      onClick={() => handleExecuteImport(false)}
+                      className="wvp-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-sm cursor-pointer disabled:opacity-40"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>导入到「4. 多温损耗建模」</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

@@ -31,8 +31,12 @@ export {
 } from './core/solver';
 export {
   runCandidateThermalComparison,
+  runMultiMosBatchSimulation,
   lookupAllowablePowerScale,
   lookupAllowablePulseDuration,
   serializeThermalProject,
   parseThermalProject,
+  type MultiMosBatchCandidate,
+  type MultiMosBatchRunItem,
+  type MultiMosBatchSimulationResult,
 } from './core/advancedAnalysis';

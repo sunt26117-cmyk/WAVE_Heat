@@ -1,7 +1,16 @@
 // Composition entry only. No import from a solver back into this module.
 export * from '../modules/thermalSimulation';
-export { buildThermalResultScopeTab } from './waveAdapter';
-export { buildPowerTempModelFromMosWcca, DEFAULT_WCCA_TEMP_GRID_C } from './mosWccaBridge';
+export { buildThermalResultScopeTab, buildMultiMosBatchScopeTab } from './waveAdapter';
+export {
+  buildPowerTempModelFromMosWcca,
+  buildMultiTempLossBundleFromMosWcca,
+  buildMultiTempScopeTabFromMosWcca,
+  parseCustomTempGrid,
+  DEFAULT_WCCA_TEMP_GRID_C,
+  type MosSelectorMultiTempRow,
+  type MosSelectorMultiTempBundleResult,
+  type MosSelectorMultiTempImportPayload,
+} from './mosWccaBridge';
 export {
   buildOperatingPointSnapshotFromDyno,
   previewDynoOperatingPointForMosConfig,

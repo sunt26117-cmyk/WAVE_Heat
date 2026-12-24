@@ -19,7 +19,9 @@ const MAX_POINTS = 600001;
 type Transition = {
   ns: number;
   toHigh: boolean;
-  gate: ReturnType<typeof gateProfile>;
+  incomingGate: ReturnType<typeof gateProfile>;
+  outgoingGate: ReturnType<typeof gateProfile>;
+  hardGate: ReturnType<typeof gateProfile>;
   rr?: { chargeNc: number; durationNs: number };
 };
 
@@ -61,19 +63,20 @@ function sampleClock(legs: Transition[][], period: number, end: number, dead: nu
     boundary(start + length);
   }
   for (const leg of legs)
-    for (const { ns, gate: g, rr } of leg) {
-      const e = g.times;
-      for (const t of g.onKnots) boundary(ns + dead + t);
-      for (const t of g.offKnots) boundary(ns + t);
-      span(ns, e.delayOff, 8);
-      span(ns + e.delayOff, e.riseV, density);
-      span(ns + e.delayOff + e.riseV, e.fallI, density);
-      span(ns + g.off, g.tail, 8);
-      span(ns + dead, e.delayOn, 8);
-      span(ns + dead + e.delayOn, e.riseI, density);
-      span(ns + dead + e.delayOn + e.riseI, e.fallV, density);
-      span(ns + dead + g.on, g.top, 8);
-      if (rr) span(ns + dead + e.delayOn + e.riseI, rr.durationNs, 16);
+    for (const { ns, incomingGate: gIn, outgoingGate: gOut, rr } of leg) {
+      const eOut = gOut.times;
+      const eIn = gIn.times;
+      for (const t of gIn.onKnots) boundary(ns + dead + t);
+      for (const t of gOut.offKnots) boundary(ns + t);
+      span(ns, eOut.delayOff, 8);
+      span(ns + eOut.delayOff, eOut.riseV, density);
+      span(ns + eOut.delayOff + eOut.riseV, eOut.fallI, density);
+      span(ns + gOut.off, gOut.tail, 8);
+      span(ns + dead, eIn.delayOn, 8);
+      span(ns + dead + eIn.delayOn, eIn.riseI, density);
+      span(ns + dead + eIn.delayOn + eIn.riseI, eIn.fallV, density);
+      span(ns + dead + gIn.on, gIn.top, 8);
+      if (rr) span(ns + dead + eIn.delayOn + eIn.riseI, rr.durationNs, 16);
     }
   grid.sort((a, b) => a - b);
   const out = [0];
@@ -163,25 +166,31 @@ export function captureSix(device: MosfetDevice, cfg: OperatingConfig, o: SixOpt
       const window = (edges[j + 1]?.ns ?? end + period) - ns;
       const s = sine(i, ns);
       const r = resolve(Math.abs(s) < 1e-12 ? 0 : Math.abs(s));
-      const g = gateProfile(r.input.gate, false, r.input.reference);
+      const hsGate = gateProfile(r.input.gate, false, r.input.reference);
+      const lsGate = r.input.lowGate
+        ? gateProfile(r.input.lowGate, false, r.input.lowReference)
+        : hsGate;
+      const incomingGate = toHigh ? hsGate : lsGate;
+      const outgoingGate = toHigh ? lsGate : hsGate;
+      const hardGate = s >= 0 ? hsGate : lsGate;
       const incomingHard = toHigh === s >= 0;
       const rr = incomingHard ? r.input.recovery : undefined;
-      const e = g.times;
+      const eIn = incomingGate.times;
       if (
-        g.on + dead > window + 1e-5 ||
-        g.off > dead + e.delayOn + 1e-5 ||
-        (rr && dead + e.delayOn + e.riseI + rr.durationNs > window)
+        incomingGate.on + dead > window + 1e-5 ||
+        outgoingGate.off > dead + eIn.delayOn + 1e-5 ||
+        (rr && dead + eIn.delayOn + eIn.riseI + rr.durationNs > window)
       )
         throw Error(phase + ' 相开关时序超出脉宽或死区，请检查调制度、死区和驱动能力。');
-      if (g.on + dead + g.top > window || g.off + g.tail > window + dead)
+      if (incomingGate.on + dead + incomingGate.top > window || outgoingGate.off + outgoingGate.tail > window + dead)
         warnings.add('栅极尾段可能被下一指令截断，平台外的栅压和栅电流仅作示意。');
       if (ns >= 0) {
-        const ref = r.reference;
+        const ref = s >= 0 ? r.highReference : r.lowReference;
         const currentNs = incomingHard ? ref.tRiNs * ref.gd.riseWeight : ref.tFiNs * ref.gd.fallWeight;
         const voltageNs = incomingHard ? ref.tFvNs : ref.tRvNs;
         referenceOverlapW += (ref.iPerMosLoad * ((busV + diodeV) * currentNs + (busV * voltageNs) / 2)) / end;
       }
-      leg.push({ ns, toHigh, gate: g, rr });
+      leg.push({ ns, toHigh, incomingGate, outgoingGate, hardGate, rr });
     }
     return leg;
   });
@@ -222,9 +231,8 @@ export function captureSix(device: MosfetDevice, cfg: OperatingConfig, o: SixOpt
       const toHigh = edge?.toHigh ?? duties[0][i] >= 1 - 1e-12;
       const age = edge ? t - edge.ns : Infinity;
       const on = age >= dead;
-      const g = edge?.gate;
-      const incoming = g && on ? g.sample(true, age - dead) : { v: on ? gate.drive : 0, i: 0 };
-      const outgoing = g ? g.sample(false, age) : { v: 0, i: 0 };
+      const incoming = edge && on ? edge.incomingGate.sample(true, age - dead) : { v: on ? gate.drive : 0, i: 0 };
+      const outgoing = edge ? edge.outgoingGate.sample(false, age) : { v: 0, i: 0 };
       const hs = toHigh ? incoming : outgoing,
         ls = toHigh ? outgoing : incoming;
       h.pwm[j] = toHigh && on ? gate.drive : 0;
@@ -241,11 +249,11 @@ export function captureSix(device: MosfetDevice, cfg: OperatingConfig, o: SixOpt
       const hardOn = toHigh !== reverse;
       const current = peak * Math.abs(s);
       // For negative phase current the low switch is the hard-commutating device.
-      const { iFraction, vFraction } = switchingFractions(g ?? null, hardOn, hardOn ? age - dead : age);
+      const { iFraction, vFraction } = switchingFractions(edge?.hardGate ?? null, hardOn, hardOn ? age - dead : age);
       const rr = edge?.rr;
       let irr = 0;
       if (rr && hardOn) {
-        const x = age - dead - edge.gate.times.delayOn - edge.gate.times.riseI;
+        const x = age - dead - edge.incomingGate.times.delayOn - edge.incomingGate.times.riseI;
         irr = ((2 * rr.chargeNc) / rr.durationNs) * Math.max(0, 1 - Math.abs((2 * x) / rr.durationNs - 1));
       }
       recovery[j] = irr;

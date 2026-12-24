@@ -1,9 +1,79 @@
 import type {
   AutomotivePreset,
   BoundedParam,
+  BridgeSide,
   MosfetDevice,
   OperatingConfig,
+  SideGateDriveParams,
+  TopologyType,
 } from './types';
+
+export function isBridgeTopology(topology: TopologyType): boolean {
+  return topology === 'HALF_BRIDGE_SYNC' || topology === 'THREE_PHASE_SVPWM';
+}
+
+export function extractHighSideGateDrive(cfg: OperatingConfig): SideGateDriveParams {
+  return {
+    iSourceMa: { ...cfg.iSourceMa },
+    iSinkMa: { ...cfg.iSinkMa },
+    rgExtCC: { ...cfg.rgExtCC },
+    rPdCC: { ...cfg.rPdCC },
+    rgOn: { ...cfg.rgOn },
+    rgOff: { ...cfg.rgOff },
+    rDrvOn: { ...cfg.rDrvOn },
+    rDrvOff: { ...cfg.rDrvOff },
+  };
+}
+
+export function resolveSideGateDrive(
+  cfg: OperatingConfig,
+  side: BridgeSide,
+): SideGateDriveParams {
+  if (side === 'LOW_SIDE' && isBridgeTopology(cfg.topology) && cfg.lowSideGateDrive) {
+    return cfg.lowSideGateDrive;
+  }
+  return {
+    iSourceMa: cfg.iSourceMa,
+    iSinkMa: cfg.iSinkMa,
+    rgExtCC: cfg.rgExtCC,
+    rPdCC: cfg.rPdCC,
+    rgOn: cfg.rgOn,
+    rgOff: cfg.rgOff,
+    rDrvOn: cfg.rDrvOn,
+    rDrvOff: cfg.rDrvOff,
+  };
+}
+
+function boundedEqual(a: BoundedParam, b: BoundedParam): boolean {
+  return (
+    Math.abs(a.min - b.min) <= 1e-9 &&
+    Math.abs(a.typ - b.typ) <= 1e-9 &&
+    Math.abs(a.max - b.max) <= 1e-9
+  );
+}
+
+/**
+ * Returns true when half-bridge or 3-phase topology has distinct HS and LS gate-drive parameters
+ * in the active driveMode (CC or VR).
+ */
+export function hasAsymmetricBridgeGateDrive(cfg: OperatingConfig): boolean {
+  if (!isBridgeTopology(cfg.topology) || !cfg.lowSideGateDrive) return false;
+  const ls = cfg.lowSideGateDrive;
+  if (cfg.driveMode === 'CC') {
+    return !(
+      boundedEqual(cfg.iSourceMa, ls.iSourceMa) &&
+      boundedEqual(cfg.iSinkMa, ls.iSinkMa) &&
+      boundedEqual(cfg.rgExtCC, ls.rgExtCC) &&
+      boundedEqual(cfg.rPdCC, ls.rPdCC)
+    );
+  }
+  return !(
+    boundedEqual(cfg.rgOn, ls.rgOn) &&
+    boundedEqual(cfg.rgOff, ls.rgOff) &&
+    boundedEqual(cfg.rDrvOn, ls.rDrvOn) &&
+    boundedEqual(cfg.rDrvOff, ls.rDrvOff)
+  );
+}
 
 /**
  * 按典型值与精度百分比 (±%) 生成三值参数，自动规整小数位
@@ -319,6 +389,42 @@ export function normalizeOperatingConfig(raw: unknown): OperatingConfig {
       typeof r.rDrvOff === 'number' ? r.rDrvOff : undefined,
       rgTol,
     ),
+    lowSideGateDrive: (() => {
+      const rawLs = r.lowSideGateDrive;
+      if (!rawLs || typeof rawLs !== 'object') return undefined;
+      const lsObj = rawLs as Record<string, unknown>;
+      const pickLs = (k: keyof SideGateDriveParams, hsFb: BoundedParam): BoundedParam => {
+        const val = lsObj[k];
+        if (isBounded(val)) {
+          return {
+            min: Number.isFinite(val.min) ? val.min : hsFb.min,
+            typ: Number.isFinite(val.typ) ? val.typ : hsFb.typ,
+            max: Number.isFinite(val.max) ? val.max : hsFb.max,
+            tolPct: Number.isFinite(val.tolPct) ? val.tolPct : hsFb.tolPct,
+            autoFromTol: Boolean(val.autoFromTol),
+          };
+        }
+        return { ...hsFb };
+      };
+      const hsISource = pickBounded('iSourceMa', DEFAULT_CONFIG.iSourceMa, typeof r.iSourceMa === 'number' ? r.iSourceMa : undefined, igTol);
+      const hsISink = pickBounded('iSinkMa', DEFAULT_CONFIG.iSinkMa, typeof r.iSinkMa === 'number' ? r.iSinkMa : undefined, igTol);
+      const hsRgExt = pickBounded('rgExtCC', DEFAULT_CONFIG.rgExtCC, typeof r.rgExtCC === 'number' ? r.rgExtCC : undefined, rgTol);
+      const hsRPd = pickBounded('rPdCC', DEFAULT_CONFIG.rPdCC, typeof r.rPdCC === 'number' ? r.rPdCC : undefined, rgTol);
+      const hsRgOn = pickBounded('rgOn', DEFAULT_CONFIG.rgOn, typeof r.rgOn === 'number' ? r.rgOn : undefined, rgTol);
+      const hsRgOff = pickBounded('rgOff', DEFAULT_CONFIG.rgOff, typeof r.rgOff === 'number' ? r.rgOff : undefined, rgTol);
+      const hsRDrvOn = pickBounded('rDrvOn', DEFAULT_CONFIG.rDrvOn, typeof r.rDrvOn === 'number' ? r.rDrvOn : undefined, rgTol);
+      const hsRDrvOff = pickBounded('rDrvOff', DEFAULT_CONFIG.rDrvOff, typeof r.rDrvOff === 'number' ? r.rDrvOff : undefined, rgTol);
+      return {
+        iSourceMa: pickLs('iSourceMa', hsISource),
+        iSinkMa: pickLs('iSinkMa', hsISink),
+        rgExtCC: pickLs('rgExtCC', hsRgExt),
+        rPdCC: pickLs('rPdCC', hsRPd),
+        rgOn: pickLs('rgOn', hsRgOn),
+        rgOff: pickLs('rgOff', hsRgOff),
+        rDrvOn: pickLs('rDrvOn', hsRDrvOn),
+        rDrvOff: pickLs('rDrvOff', hsRDrvOff),
+      };
+    })(),
     tj: pickBounded(
       'tj',
       DEFAULT_CONFIG.tj,

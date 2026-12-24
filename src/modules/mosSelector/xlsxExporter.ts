@@ -7,6 +7,7 @@ import type {
   SweepSeries,
 } from './types';
 import { evaluateDevice } from './wccaEngine';
+import { hasAsymmetricBridgeGateDrive, resolveSideGateDrive } from './presets';
 import { sanitizeProjectFilename } from './projectFile';
 import { saveFileDesktopAware, type SaveFileResult } from '../desktopBridge';
 
@@ -649,19 +650,31 @@ export function buildWccaReportSheets(
     ['占空比', 'PWM 指令占空比 D', fmtBounded(cfg.dutyPct, '%'), '半桥按对称死区推导 D_hs=D-t_dead·f_sw, D_ls=1-D-t_dead·f_sw, D_dead=2·t_dead·f_sw (合计100%)'],
     ['死区时间', '死区 t_dead', fmtBounded(cfg.tdeadNs, 'ns'), 'Min 用于时序直通校验，Max 用于死区损耗与有效脉宽预算'],
     ['栅极驱动', '驱动模式 & Vgs', `${cfg.driveMode === 'CC' ? '恒流驱动' : '电压+电阻驱动'} · ${fmtBounded(cfg.vgs, 'V')}`, 'Max 通道取 Vgs_min，Min/快速开通取 Vgs_max'],
-    ...(cfg.driveMode === 'CC'
-      ? [
-          ['栅极驱动', '拉电流 I_source', fmtBounded(cfg.iSourceMa, 'mA'), '假设 VCP 余量足够'],
-          ['栅极驱动', '灌电流 I_sink', fmtBounded(cfg.iSinkMa, 'mA'), 'min(I_sink, Vgs(t)/(Rg_int+Rg_ext))'],
-          ['栅极驱动', '外置电阻 Rg_ext', fmtBounded(cfg.rgExtCC, 'Ω'), ''],
-          ['栅极驱动', '下拉内阻 R_pd', fmtBounded(cfg.rPdCC, 'Ω'), '仅关断保持时的米勒校核'],
-        ]
-      : [
-          ['栅极驱动', '外部开通电阻 Rg_on', fmtBounded(cfg.rgOn, 'Ω'), ''],
-          ['栅极驱动', '外部关断电阻 Rg_off', fmtBounded(cfg.rgOff, 'Ω'), ''],
-          ['栅极驱动', '预驱拉电阻 Rdrv_on', fmtBounded(cfg.rDrvOn, 'Ω'), ''],
-          ['栅极驱动', '预驱灌电阻 Rdrv_off', fmtBounded(cfg.rDrvOff, 'Ω'), ''],
-        ]),
+    ...(() => {
+      const asym = hasAsymmetricBridgeGateDrive(cfg);
+      const sides = asym
+        ? ([
+            ['上管 HS', resolveSideGateDrive(cfg, 'HIGH_SIDE')],
+            ['下管 LS', resolveSideGateDrive(cfg, 'LOW_SIDE')],
+          ] as const)
+        : ([['', resolveSideGateDrive(cfg, 'HIGH_SIDE')]] as const);
+      return sides.flatMap(([prefix, d]) => {
+        const tag = prefix ? `[${prefix}] ` : '';
+        return cfg.driveMode === 'CC'
+          ? [
+              ['栅极驱动', `${tag}拉电流 I_source`, fmtBounded(d.iSourceMa, 'mA'), '假设 VCP 余量足够'],
+              ['栅极驱动', `${tag}灌电流 I_sink`, fmtBounded(d.iSinkMa, 'mA'), 'min(I_sink, Vgs(t)/(Rg_int+Rg_ext))'],
+              ['栅极驱动', `${tag}外置电阻 Rg_ext`, fmtBounded(d.rgExtCC, 'Ω'), ''],
+              ['栅极驱动', `${tag}下拉内阻 R_pd`, fmtBounded(d.rPdCC, 'Ω'), '仅关断保持时的米勒校核'],
+            ]
+          : [
+              ['栅极驱动', `${tag}外部开通电阻 Rg_on`, fmtBounded(d.rgOn, 'Ω'), ''],
+              ['栅极驱动', `${tag}外部关断电阻 Rg_off`, fmtBounded(d.rgOff, 'Ω'), ''],
+              ['栅极驱动', `${tag}预驱拉电阻 Rdrv_on`, fmtBounded(d.rDrvOn, 'Ω'), ''],
+              ['栅极驱动', `${tag}预驱灌电阻 Rdrv_off`, fmtBounded(d.rDrvOff, 'Ω'), ''],
+            ];
+      });
+    })(),
     ['WCCA边界', '固定结温 Tj', fmtBounded(cfg.tj, '°C'), '每条 Rds(on) 先按 k(Tj)/k(T_test) 修正至目标结温再按 Vgs 插值'],
     ['WCCA边界', '缺失兜底倍率 Max / Min', `${cfg.maxFallback} / ${cfg.minFallback}`, `高温 Qrr 放大系数: ${cfg.qrrHotFactor}`],
   ];

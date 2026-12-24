@@ -13,8 +13,14 @@ import {
   normalizeMagnitudeTriplet,
   resolveEffectiveVgsBounds,
 } from './polarity';
+import {
+  hasAsymmetricBridgeGateDrive,
+  isBridgeTopology,
+  resolveSideGateDrive,
+} from './presets';
 import type {
   AutomotiveDeratingCheck,
+  BridgeSide,
   CalculationStep,
   ChannelResult,
   DualTempSweepResult,
@@ -488,9 +494,19 @@ export function calcGateCurrents(
   p: ResolvedMosParams,
   cfg: OperatingConfig,
   mode: 'typ' | 'maxLoss' | 'fastTurnOn' | 'minLoss',
+  sideOverride?: BridgeSide,
 ): GateDriveResult {
   const isSlow = mode === 'maxLoss';
   const isFast = mode === 'fastTurnOn' || mode === 'minLoss';
+  const side: BridgeSide =
+    sideOverride ?? (isBridgeTopology(cfg.topology) ? cfg.bridgeSide : 'HIGH_SIDE');
+  const sideDrive = resolveSideGateDrive(cfg, side);
+  const sideTag =
+    isBridgeTopology(cfg.topology) && hasAsymmetricBridgeGateDrive(cfg)
+      ? side === 'LOW_SIDE'
+        ? '[下管 LS] '
+        : '[上管 HS] '
+      : '';
 
   const vgsBounds = resolveEffectiveVgsBounds(cfg);
   const vgsEff = isSlow ? vgsBounds.min : isFast ? vgsBounds.max : vgsBounds.typ;
@@ -527,30 +543,30 @@ export function calcGateCurrents(
   const shareNote =
     gateShareFactor > 1 ? `（${gateShareFactor}并共用驱动）` : '';
   if (cc) {
-    const rgExt = isSlow ? cfg.rgExtCC.max : isFast ? cfg.rgExtCC.min : cfg.rgExtCC.typ;
+    const rgExt = isSlow ? sideDrive.rgExtCC.max : isFast ? sideDrive.rgExtCC.min : sideDrive.rgExtCC.typ;
     // Active current sink uses the gate path. R_pd is the separate off-state pull-down.
     rTotOff = rTotOn = Math.max(0, rgIntEff + rgExt);
     const currentCorner = isSlow ? 'min' : isFast ? 'max' : 'typ';
-    const sourceTotal = Math.max(0, cfg.iSourceMa[currentCorner]) / 1000;
-    const sinkTotal = Math.max(0, cfg.iSinkMa[currentCorner]) / 1000;
+    const sourceTotal = Math.max(0, sideDrive.iSourceMa[currentCorner]) / 1000;
+    const sinkTotal = Math.max(0, sideDrive.iSinkMa[currentCorner]) / 1000;
     source = sourceTotal / gateShareFactor;
     sink = sinkTotal / gateShareFactor;
     const splitDesc =
       gateShareFactor > 1
         ? `总 Isource/Isink=${f(sourceTotal * 1000, 2)}/${f(sinkTotal * 1000, 2)} mA ÷ ${gateShareFactor} → 单管 ${f(source * 1000, 2)}/${f(sink * 1000, 2)} mA`
         : `Isource=${f(source * 1000, 2)} mA, Isink=${f(sink * 1000, 2)} mA`;
-    usedParamsDesc = `CC${shareNote} · Vgs=${f(vgsEff, 2)} V${vgsOriginTag}, Vth=${f(vthEff, 2)} V, Vpl=${f(vplEff, 2)} V, ${splitDesc}, Rg=${f(rTotOff, 3)} Ω, 放电转折电压=${f(sink * rTotOff, 3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff + source * rTotOn, 2)} V（未计驱动器压降）`;
+    usedParamsDesc = `${sideTag}CC${shareNote} · Vgs=${f(vgsEff, 2)} V${vgsOriginTag}, Vth=${f(vthEff, 2)} V, Vpl=${f(vplEff, 2)} V, ${splitDesc}, Rg=${f(rTotOff, 3)} Ω, 放电转折电压=${f(sink * rTotOff, 3)} V，保持恒流至目标 Vgs 所需 VCP−Vs 至少 ${f(vgsEff + source * rTotOn, 2)} V（未计驱动器压降）`;
   } else {
-    const rgOnVal = isSlow ? cfg.rgOn.max : isFast ? cfg.rgOn.min : cfg.rgOn.typ;
-    const rgOffVal = isSlow ? cfg.rgOff.max : isFast ? cfg.rgOff.min : cfg.rgOff.typ;
-    const rDrvOnVal = isSlow ? cfg.rDrvOn.max : isFast ? cfg.rDrvOn.min : cfg.rDrvOn.typ;
-    const rDrvOffVal = isSlow ? cfg.rDrvOff.max : isFast ? cfg.rDrvOff.min : cfg.rDrvOff.typ;
+    const rgOnVal = isSlow ? sideDrive.rgOn.max : isFast ? sideDrive.rgOn.min : sideDrive.rgOn.typ;
+    const rgOffVal = isSlow ? sideDrive.rgOff.max : isFast ? sideDrive.rgOff.min : sideDrive.rgOff.typ;
+    const rDrvOnVal = isSlow ? sideDrive.rDrvOn.max : isFast ? sideDrive.rDrvOn.min : sideDrive.rDrvOn.typ;
+    const rDrvOffVal = isSlow ? sideDrive.rDrvOff.max : isFast ? sideDrive.rDrvOff.min : sideDrive.rDrvOff.typ;
 
     rTotOn = Math.max(0.1, rgIntEff + rgOnVal + rDrvOnVal * gateShareFactor);
     rTotOff = Math.max(0.1, rgIntEff + rgOffVal + rDrvOffVal * gateShareFactor);
     const rDrvOnExpr = gateShareFactor > 1 ? `${gateShareFactor}×${f(rDrvOnVal, 2)}` : f(rDrvOnVal, 2);
     const rDrvOffExpr = gateShareFactor > 1 ? `${gateShareFactor}×${f(rDrvOffVal, 2)}` : f(rDrvOffVal, 2);
-    usedParamsDesc = `VR模式${shareNote}: |Vgs|=${f(vgsEff, 2)}V${vgsOriginTag}, |Vth|=${f(vthEff, 2)}V, |Vpl|=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${rDrvOnExpr}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${rDrvOffExpr}=${f(rTotOff, 2)}Ω`;
+    usedParamsDesc = `${sideTag}VR模式${shareNote}: |Vgs|=${f(vgsEff, 2)}V${vgsOriginTag}, |Vth|=${f(vthEff, 2)}V, |Vpl|=${f(vplEff, 2)}V, Rtot_on=${f(rgIntEff, 2)}+${f(rgOnVal, 2)}+${rDrvOnExpr}=${f(rTotOn, 2)}Ω, Rtot_off=${f(rgIntEff, 2)}+${f(rgOffVal, 2)}+${rDrvOffExpr}=${f(rTotOff, 2)}Ω`;
   }
 
   const rise = gateRamp(vgsEff - vthEff, dvOn, rTotOn, source, cc);
@@ -1309,7 +1325,8 @@ function evaluateOperatingPoint(
   // 对管最快开通延时（电荷法）：互补桥臂本管关断必须在 t_dead + td_on_opp 之前完成，否则发生桥臂硬直通
   let oppTurnOnDelayNs = 0;
   if (isBridgeTopo && timing.hasPwmEdges) {
-    const fast = calcGateCurrents(p, cfg, 'fastTurnOn');
+    const oppSide: BridgeSide = cfg.bridgeSide === 'LOW_SIDE' ? 'HIGH_SIDE' : 'LOW_SIDE';
+    const fast = calcGateCurrents(p, cfg, 'fastTurnOn', oppSide);
     const gdFast = currentEdge(p,fast,vbus,tj,iOn,cfg.driveMode === 'CC')?.drive ?? fast;
     const qgs1MinNc = Math.max(0, (p.qgs.min ?? 0) - (p.qgs2.min ?? 0));
     const tdOnFastCalc =
@@ -2030,7 +2047,8 @@ function solveMaxDutyCandidates(
     candidateDuties.push(...buildHalfBridgeDutyCandidates(dMin, dMax, periodNs, tdeadNs));
 
     const dSet = Math.max(0, tdeadNs) / periodNs;
-    const fast = calcGateCurrents(p, cfg, 'fastTurnOn');
+    const oppSide: BridgeSide = cfg.bridgeSide === 'LOW_SIDE' ? 'HIGH_SIDE' : 'LOW_SIDE';
+    const fast = calcGateCurrents(p, cfg, 'fastTurnOn', oppSide);
     const gdFast = currentEdge(p,fast,vbus,tj,iPerMosLoad,cfg.driveMode === 'CC')?.drive ?? fast;
     const qgs1MinNc = Math.max(0, (p.qgs.min ?? 0) - (p.qgs2.min ?? 0));
     const tdOnFastCalc =
@@ -2459,9 +2477,54 @@ export function solveSingleChannel(
   }
   gd = ev.drive;
   const pGateCluster = pmosBlockedPwm ? NaN : nPar * nomRef.pGateTotal;
+  const asymThreePhase =
+    effectiveCfg.topology === 'THREE_PHASE_SVPWM' &&
+    !pmosBlockedPwm &&
+    hasAsymmetricBridgeGateDrive(effectiveCfg);
+  let oppNomRef: SinglePointEval = nomRef;
+  let oppPwmCluster = pPwmCluster;
+  let oppGateCluster = pGateCluster;
+  if (asymThreePhase) {
+    const oppSide: BridgeSide =
+      effectiveCfg.bridgeSide === 'LOW_SIDE' ? 'HIGH_SIDE' : 'LOW_SIDE';
+    const oppCfg: OperatingConfig = { ...effectiveCfg, bridgeSide: oppSide };
+    const oppGd = calcGateCurrents(
+      p,
+      oppCfg,
+      isMax ? 'maxLoss' : isMin ? 'minLoss' : 'typ',
+      oppSide,
+    );
+    oppNomRef = evaluateOperatingPoint(
+      p,
+      oppCfg,
+      channel,
+      tj,
+      vbus,
+      iloadInput,
+      nPar,
+      1.0,
+      iNominalPerMos,
+      fswHz,
+      ev.dutyCmd,
+      tdeadUsedNs,
+      oppGd,
+      rdsOhm,
+      ev.rl,
+      iloadOverride !== null,
+    );
+    oppPwmCluster =
+      ev.pwmTimingStatus === 'FAIL' || oppNomRef.pwmTimingStatus === 'FAIL'
+        ? NaN
+        : nPar * oppNomRef.pPwmTotal;
+    oppGateCluster = nPar * oppNomRef.pGateTotal;
+  }
   const invValid =
-    effectiveCfg.topology === 'THREE_PHASE_SVPWM' && !pmosBlockedPwm && Number.isFinite(pPwmCluster);
-  const scale6N = (v: number) => (invValid && Number.isFinite(v) ? 6 * nPar * v : NaN);
+    effectiveCfg.topology === 'THREE_PHASE_SVPWM' &&
+    !pmosBlockedPwm &&
+    Number.isFinite(pPwmCluster) &&
+    Number.isFinite(oppPwmCluster);
+  const sum3Pair = (a: number, b: number) =>
+    invValid && Number.isFinite(a) && Number.isFinite(b) ? 3 * nPar * (a + b) : NaN;
   const inverterSummary: ThreePhaseInverterSummary | undefined =
     effectiveCfg.topology === 'THREE_PHASE_SVPWM' && !pmosBlockedPwm
       ? {
@@ -2469,18 +2532,21 @@ export function solveSingleChannel(
           parallelCount: nPar,
           pSingleMosW: pmosBlockedPwm ? NaN : ev.pPwmTotal,
           pPositionW: pPwmCluster,
-          pPhaseLegW: invValid ? 2 * pPwmCluster : NaN,
-          pInverterTotalW: invValid ? 6 * pPwmCluster : NaN,
-          pInverterGateTotalW: Number.isFinite(pGateCluster) ? 6 * pGateCluster : NaN,
+          pPhaseLegW: invValid ? pPwmCluster + oppPwmCluster : NaN,
+          pInverterTotalW: invValid ? 3 * (pPwmCluster + oppPwmCluster) : NaN,
+          pInverterGateTotalW:
+            Number.isFinite(pGateCluster) && Number.isFinite(oppGateCluster)
+              ? 3 * (pGateCluster + oppGateCluster)
+              : NaN,
           partsTotal: {
-            pCond: scale6N(nomRef.pCond),
-            pSw: scale6N(nomRef.pSw),
-            pSwVoltage: scale6N(nomRef.pSwVoltage),
-            pSwCurrent: scale6N(nomRef.pSwCurrent),
-            pDead: scale6N(nomRef.pDead),
-            pRr: scale6N(nomRef.pRr),
-            pOss: scale6N(nomRef.pOss),
-            pGateMos: scale6N(nomRef.pGateMos),
+            pCond: sum3Pair(nomRef.pCond, oppNomRef.pCond),
+            pSw: sum3Pair(nomRef.pSw, oppNomRef.pSw),
+            pSwVoltage: sum3Pair(nomRef.pSwVoltage, oppNomRef.pSwVoltage),
+            pSwCurrent: sum3Pair(nomRef.pSwCurrent, oppNomRef.pSwCurrent),
+            pDead: sum3Pair(nomRef.pDead, oppNomRef.pDead),
+            pRr: sum3Pair(nomRef.pRr, oppNomRef.pRr),
+            pOss: sum3Pair(nomRef.pOss, oppNomRef.pOss),
+            pGateMos: sum3Pair(nomRef.pGateMos, oppNomRef.pGateMos),
           },
         }
       : undefined;
@@ -2908,13 +2974,11 @@ export function calcShootThroughWcca(
     };
   }
 
-  // 1) 时序硬直通校验（最慢关断 vs 最快开通 vs 最小死区 t_dead_min）
-  let gdSlow = calcGateCurrents(p, cfg, 'maxLoss');
-  const fast = calcGateCurrents(p, cfg, 'fastTurnOn');
-
   const vRatioMax = miller(p,cfg.vbus.max)?.ratio ?? Math.sqrt(Math.max(0.05, cfg.vbus.max / p.testCondDyn.vds_V));
   const qgdMaxEffNc = (p.qgd.max ?? 0) * vRatioMax;
+  const qgdMinEffNc = (p.qgd.min ?? 0) * vRatioMax;
   const qgsMaxNc = p.qgs.max ?? 0;
+  const qgs1MinNc = Math.max(0, (p.qgs.min ?? 0) - (p.qgs2.min ?? 0));
   const nPar = Math.max(1, Math.round(cfg.parallelCount || 1));
   const imbalance = nPar > 1 ? Math.max(1, cfg.parallelImbalance || 1.1) : 1;
   const iMaxPerMos = (Math.max(0, cfg.iload.max) / nPar) * imbalance;
@@ -2924,77 +2988,161 @@ export function calcShootThroughWcca(
     iRefForQgs2 > 0
       ? Math.min(2.5, Math.sqrt(iRefForQgs2 / Math.max(1, p.testCondDyn.id_A)))
       : 0;
-  const edge = currentEdge(p,gdSlow,cfg.vbus.max,cfg.tj.max,iRefForQgs2,cfg.driveMode === 'CC');
-  gdSlow = edge?.drive ?? gdSlow;
-  const gdFast = currentEdge(p,fast,cfg.vbus.max,cfg.tj.max,iRefForQgs2,cfg.driveMode === 'CC')?.drive ?? fast;
-  const qgs2MaxEffNc = (p.qgs2.max ?? 0) * (edge?.ratio ?? iRatioQgs2Max);
-  const qgMaxEffNc = (p.qg.max ?? 0) * (gdSlow.vgsEff / p.testCondDyn.vgs_V);
-
-  const qgsOff = usesRl(cfg) || edge
-    ? Math.max(0,qgsMaxNc-(p.qgs2.max ?? 0)) + qgs2MaxEffNc
-    : qgsMaxNc;
-  const qOverMaxNc = Math.max(0, qgMaxEffNc - qgsOff - qgdMaxEffNc);
-  const iOffDelayA = gdSlow.iOffDelayEff;
-  const tdOffCalcNs = iOffDelayA > 0 ? qOverMaxNc / iOffDelayA : Infinity;
-  const tdOffUsedNs = Number.isFinite(tdOffCalcNs)
-    ? Math.max(tdOffCalcNs, p.tdOff.max ?? 0)
-    : Infinity;
-  const tFallMaxNs =
-    gdSlow.iOffEff > 0 && gdSlow.iOffFiEff > 0
-      ? qgdMaxEffNc / gdSlow.iOffEff + qgs2MaxEffNc / gdSlow.iOffFiEff
-      : Infinity;
-  const tOffMaxNs = tdOffUsedNs + tFallMaxNs;
-
-  // 对管最快开通延时：按实际最快驱动电流对 Qgs1_min 充电计算，不再用强驱动规格书 td_on_min 错压弱驱动延时
-  const qgs1MinNc = Math.max(0, (p.qgs.min ?? 0) - (p.qgs2.min ?? 0));
-  const iOnDelayFastA = gdFast.iOnDelayEff;
-  const tdOnCalcNs = iOnDelayFastA > 0 && qgs1MinNc > 0 ? qgs1MinNc / iOnDelayFastA : Infinity;
-  const tOnMinNs =
-    Number.isFinite(tdOnCalcNs) && tdOnCalcNs > 0
-      ? tdOnCalcNs
-      : p.tdOn.min ?? 5;
-
   const tDeadMinNs = Math.max(0, cfg.tdeadNs.min);
-  const tMarginNs = Number.isFinite(tOffMaxNs) ? tDeadMinNs - (tOffMaxNs - tOnMinNs) : -Infinity;
-  const timingStatus: VerdictStatus =
-    !Number.isFinite(tMarginNs) || tMarginNs <= 0 ? 'FAIL' : tMarginNs < 50 ? 'WARN' : 'PASS';
-
-  // 2) 米勒 dv/dt 寄生直通校验：对管最快开通 (Vgs_max, Rg_min, Isrc_max) vs 关断管最劣高温阈值 & 最大下拉阻抗
-  const qgdMinEffNc = (p.qgd.min ?? 0) * vRatioMax;
-  const tVfMinNs = gdFast.iOnEff > 0 ? Math.max(1.0, qgdMinEffNc / gdFast.iOnEff) : Infinity;
-  const dvdtMaxVns = Number.isFinite(tVfMinNs) ? cfg.vbus.max / tVfMinNs : 0;
-
   const { factor: gateShareFactor } = resolveParallelGateShareFactor(cfg);
-  const rPullMax =
-    cfg.driveMode === 'CC'
-      ? (p.rgInt.max ?? 1.5) + cfg.rgExtCC.max + cfg.rPdCC.max * gateShareFactor
-      : (p.rgInt.max ?? 1.5) + cfg.rgOff.max + cfg.rDrvOff.max * gateShareFactor;
 
-  let millerStatus: VerdictStatus = 'N/A';
-  let vMiller = NaN;
-  let vThWorst = NaN;
-  let vMargin = NaN;
-  let millerCapRatio: number | null = null;
-  let millerNote = '';
-  let tauNs = NaN;
-  let vSs = NaN;
+  const evalDirection = (offSide: BridgeSide, onSide: BridgeSide) => {
+    const label = offSide === 'HIGH_SIDE' ? '上管关断→下管开通' : '下管关断→上管开通';
+    let gdSlow = calcGateCurrents(p, cfg, 'maxLoss', offSide);
+    const fast = calcGateCurrents(p, cfg, 'fastTurnOn', onSide);
+    const edge = currentEdge(p, gdSlow, cfg.vbus.max, cfg.tj.max, iRefForQgs2, cfg.driveMode === 'CC');
+    gdSlow = edge?.drive ?? gdSlow;
+    const gdFast =
+      currentEdge(p, fast, cfg.vbus.max, cfg.tj.max, iRefForQgs2, cfg.driveMode === 'CC')?.drive ??
+      fast;
+    const qgs2MaxEffNc = (p.qgs2.max ?? 0) * (edge?.ratio ?? iRatioQgs2Max);
+    const qgMaxEffNc = (p.qg.max ?? 0) * (gdSlow.vgsEff / p.testCondDyn.vgs_V);
 
-  if (p.crss.max !== null && p.ciss.min !== null && p.ciss.min > 0) {
-    tauNs = Math.max(0.01, rPullMax * p.ciss.min * 1e-3);
-    vSs = rPullMax * p.crss.max * 1e-3 * dvdtMaxVns;
-    vMiller = Number.isFinite(tVfMinNs) ? vSs * (1 - Math.exp(-tVfMinNs / tauNs)) : 0;
-    vThWorst = Math.max(0.2, (p.vth.min ?? 1.0) + (p.vthTc / 1000) * (cfg.tj.max - 25));
-    vMargin = vThWorst - vMiller;
-    millerCapRatio = p.crss.max / p.ciss.min;
-    millerStatus = vMargin <= 0 ? 'FAIL' : vMargin < 0.3 ? 'WARN' : 'PASS';
-  } else {
-    millerStatus = 'WARN';
-    millerNote = '缺少 Crss 或 Ciss 参数，无法完成米勒 dv/dt 校验';
-  }
+    const qgsOff =
+      usesRl(cfg) || edge
+        ? Math.max(0, qgsMaxNc - (p.qgs2.max ?? 0)) + qgs2MaxEffNc
+        : qgsMaxNc;
+    const qOverMaxNc = Math.max(0, qgMaxEffNc - qgsOff - qgdMaxEffNc);
+    const iOffDelayA = gdSlow.iOffDelayEff;
+    const tdOffCalcNs = iOffDelayA > 0 ? qOverMaxNc / iOffDelayA : Infinity;
+    const tdOffUsedNs = Number.isFinite(tdOffCalcNs)
+      ? Math.max(tdOffCalcNs, p.tdOff.max ?? 0)
+      : Infinity;
+    const tFallMaxNs =
+      gdSlow.iOffEff > 0 && gdSlow.iOffFiEff > 0
+        ? qgdMaxEffNc / gdSlow.iOffEff + qgs2MaxEffNc / gdSlow.iOffFiEff
+        : Infinity;
+    const tOffMaxNs = tdOffUsedNs + tFallMaxNs;
+
+    // 对管最快开通延时：按实际最快驱动电流对 Qgs1_min 充电计算，不再用强驱动规格书 td_on_min 错压弱驱动延时
+    const iOnDelayFastA = gdFast.iOnDelayEff;
+    const tdOnCalcNs = iOnDelayFastA > 0 && qgs1MinNc > 0 ? qgs1MinNc / iOnDelayFastA : Infinity;
+    const tOnMinNs =
+      Number.isFinite(tdOnCalcNs) && tdOnCalcNs > 0 ? tdOnCalcNs : p.tdOn.min ?? 5;
+
+    const tMarginNs = Number.isFinite(tOffMaxNs) ? tDeadMinNs - (tOffMaxNs - tOnMinNs) : -Infinity;
+    const timingStatus: VerdictStatus =
+      !Number.isFinite(tMarginNs) || tMarginNs <= 0 ? 'FAIL' : tMarginNs < 50 ? 'WARN' : 'PASS';
+
+    // 米勒 dv/dt 寄生直通校验：对管最快开通 (onSide) vs 关断管最劣高温阈值 & 最大下拉阻抗 (offSide)
+    const tVfMinNs = gdFast.iOnEff > 0 ? Math.max(1.0, qgdMinEffNc / gdFast.iOnEff) : Infinity;
+    const dvdtMaxVns = Number.isFinite(tVfMinNs) ? cfg.vbus.max / tVfMinNs : 0;
+    const offDrive = resolveSideGateDrive(cfg, offSide);
+    const rPullMax =
+      cfg.driveMode === 'CC'
+        ? (p.rgInt.max ?? 1.5) + offDrive.rgExtCC.max + offDrive.rPdCC.max * gateShareFactor
+        : (p.rgInt.max ?? 1.5) + offDrive.rgOff.max + offDrive.rDrvOff.max * gateShareFactor;
+
+    let millerStatus: VerdictStatus = 'N/A';
+    let vMiller = NaN;
+    let vThWorst = NaN;
+    let vMargin = NaN;
+    let millerCapRatio: number | null = null;
+    let millerNote = '';
+    let tauNs = NaN;
+    let vSs = NaN;
+
+    if (p.crss.max !== null && p.ciss.min !== null && p.ciss.min > 0) {
+      tauNs = Math.max(0.01, rPullMax * p.ciss.min * 1e-3);
+      vSs = rPullMax * p.crss.max * 1e-3 * dvdtMaxVns;
+      vMiller = Number.isFinite(tVfMinNs) ? vSs * (1 - Math.exp(-tVfMinNs / tauNs)) : 0;
+      vThWorst = Math.max(0.2, (p.vth.min ?? 1.0) + (p.vthTc / 1000) * (cfg.tj.max - 25));
+      vMargin = vThWorst - vMiller;
+      millerCapRatio = p.crss.max / p.ciss.min;
+      millerStatus = vMargin <= 0 ? 'FAIL' : vMargin < 0.3 ? 'WARN' : 'PASS';
+    } else {
+      millerStatus = 'WARN';
+      millerNote = '缺少 Crss 或 Ciss 参数，无法完成米勒 dv/dt 校验';
+    }
+
+    return {
+      label,
+      qOverMaxNc,
+      iOffDelayA,
+      tdOffCalcNs,
+      tdOffUsedNs,
+      tFallMaxNs,
+      tOffMaxNs,
+      tdOnCalcNs,
+      tOnMinNs,
+      tMarginNs,
+      timingStatus,
+      tVfMinNs,
+      dvdtMaxVns,
+      rPullMax,
+      tauNs,
+      vSs,
+      vMiller,
+      vThWorst,
+      vMargin,
+      millerCapRatio,
+      millerStatus,
+      millerNote,
+    };
+  };
+
+  const isAsym = hasAsymmetricBridgeGateDrive(cfg);
+  const hsOffLsOn = evalDirection('HIGH_SIDE', 'LOW_SIDE');
+  const lsOffHsOn = isAsym ? evalDirection('LOW_SIDE', 'HIGH_SIDE') : hsOffLsOn;
+
+  const timingKey = (v: number) => (Number.isFinite(v) ? v : -Infinity);
+  const worstTiming =
+    isAsym && timingKey(lsOffHsOn.tMarginNs) < timingKey(hsOffLsOn.tMarginNs)
+      ? lsOffHsOn
+      : hsOffLsOn;
+  const otherTiming = worstTiming === hsOffLsOn ? lsOffHsOn : hsOffLsOn;
+
+  const millerKey = (v: number) => (Number.isFinite(v) ? v : Infinity);
+  const worstMiller =
+    isAsym && millerKey(lsOffHsOn.vMargin) < millerKey(hsOffLsOn.vMargin)
+      ? lsOffHsOn
+      : hsOffLsOn;
+  const otherMiller = worstMiller === hsOffLsOn ? lsOffHsOn : hsOffLsOn;
+
+  const {
+    qOverMaxNc,
+    iOffDelayA,
+    tdOffCalcNs,
+    tdOffUsedNs,
+    tFallMaxNs,
+    tOffMaxNs,
+    tdOnCalcNs,
+    tOnMinNs,
+    tMarginNs,
+    timingStatus,
+  } = worstTiming;
+  const {
+    tVfMinNs,
+    dvdtMaxVns,
+    rPullMax,
+    tauNs,
+    vSs,
+    vMiller,
+    vThWorst,
+    vMargin,
+    millerCapRatio,
+    millerStatus,
+    millerNote,
+  } = worstMiller;
 
   let overall: VerdictStatus = 'PASS';
   if (timingStatus === 'FAIL' || millerStatus === 'FAIL') overall = 'FAIL';
   else if (timingStatus === 'WARN' || millerStatus === 'WARN') overall = 'WARN';
+
+  const timingAsymPrefix = isAsym ? `【双向最劣：${worstTiming.label}】` : '';
+  const timingAsymAlt = isAsym
+    ? `；反向 (${otherTiming.label}) 裕量 ${f(otherTiming.tMarginNs, 1)} ns`
+    : '';
+  const millerAsymPrefix = isAsym ? `【双向最劣：${worstMiller.label}】` : '';
+  const millerAsymAlt =
+    isAsym && Number.isFinite(otherMiller.vMargin)
+      ? `；反向 (${otherMiller.label}) 裕量 ${f(otherMiller.vMargin, 3)} V`
+      : '';
 
   const steps: CalculationStep[] = [
     {
@@ -3004,7 +3152,7 @@ export function calcShootThroughWcca(
       formula:
         (usesRl(cfg) ? 'RL 关断 Qgs_max 取 Qgs1 + Qgs2(I峰)。' : '') +
         'Q_over = max(0, Qg_max - Qgs_max - Qgd_max); td_off = max(Q_over / I_off_delay, td_off_ds_max); t_off_max = td_off + Qgd_max/Ig_off + Qgs2_max/Ig_fi; t_margin = t_dead_min - (t_off_max - t_on_min)',
-      substitution: `Q_over=${f(qOverMaxNc, 2)} nC, I_off_delay=${f(iOffDelayA * 1000, 1)} mA → td_off_calc=${f(tdOffCalcNs, 1)} ns (取max后 ${f(tdOffUsedNs, 1)} ns); t_off_max = ${f(tdOffUsedNs, 1)} + ${f(tFallMaxNs, 1)} = ${f(tOffMaxNs, 1)} ns; t_on_min = ${f(tOnMinNs, 1)} ns; t_margin = ${f(tDeadMinNs, 1)} - (${f(tOffMaxNs, 1)} - ${f(tOnMinNs, 1)})`,
+      substitution: `${timingAsymPrefix}Q_over=${f(qOverMaxNc, 2)} nC, I_off_delay=${f(iOffDelayA * 1000, 1)} mA → td_off_calc=${f(tdOffCalcNs, 1)} ns (取max后 ${f(tdOffUsedNs, 1)} ns); t_off_max = ${f(tdOffUsedNs, 1)} + ${f(tFallMaxNs, 1)} = ${f(tOffMaxNs, 1)} ns; t_on_min = ${f(tOnMinNs, 1)} ns; t_margin = ${f(tDeadMinNs, 1)} - (${f(tOffMaxNs, 1)} - ${f(tOnMinNs, 1)})${timingAsymAlt}`,
       resultText: `${f(tMarginNs, 1)} ns (${timingStatus})`,
     },
     {
@@ -3015,7 +3163,7 @@ export function calcShootThroughWcca(
         'dv/dt_max = Vbus_max / max(1, Qgd_min_eff / Ig_on_max); τ = R_pull_max·Ciss_min; V_miller = R_pull_max·Crss_max·(dv/dt_max)·(1 - e^(-t_vf/τ)); V_margin = Vth(Tj_max) - V_miller',
       substitution:
         Number.isFinite(vMiller)
-          ? `t_vf_min=${f(tVfMinNs, 2)} ns → dv/dt_max=${f(dvdtMaxVns, 2)} V/ns; R_pull_max=${f(rPullMax, 2)} Ω, τ=${f(tauNs, 2)} ns; V_miller=${f(vSs, 3)}×(1-e^(-${f(tVfMinNs / tauNs, 2)}))=${f(vMiller, 3)} V; Vth(${cfg.tj.max}°C)=${f(vThWorst, 3)} V`
+          ? `${millerAsymPrefix}t_vf_min=${f(tVfMinNs, 2)} ns → dv/dt_max=${f(dvdtMaxVns, 2)} V/ns; R_pull_max=${f(rPullMax, 2)} Ω, τ=${f(tauNs, 2)} ns; V_miller=${f(vSs, 3)}×(1-e^(-${f(tVfMinNs / tauNs, 2)}))=${f(vMiller, 3)} V; Vth(${cfg.tj.max}°C)=${f(vThWorst, 3)} V${millerAsymAlt}`
           : millerNote,
       resultText: Number.isFinite(vMargin) ? `${f(vMargin, 3)} V (${millerStatus})` : millerStatus,
     },

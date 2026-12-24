@@ -18,6 +18,12 @@ export interface ThermalSimHubSnapshot {
   projectRevision: number;
   revision: number;
   powerModels: PowerTempModel[];
+  /** Distinguishes one-by-one single MOS pushes from explicit multi-MOS batch comparison pushes. */
+  lastPowerPushKind: 'none' | 'single' | 'batch';
+  /** Model IDs pushed together in the latest explicit batch comparison push. */
+  lastPowerBatchModelIds: string[];
+  /** Monotonic counter incremented on every explicit power model push (single or batch). */
+  powerPushSeq: number;
   extractedRcSlots: ExtractedRcSlotPayload[];
   latestDynoOperatingPoint: DynoOperatingPointSnapshot | null;
   latestMeasuredLoss: MeasuredLossSnapshot | null;
@@ -29,6 +35,9 @@ export class ThermalSimSnapshotHub {
   private projectRevision = 0;
   private revision = 0;
   private powerModels: PowerTempModel[] = [];
+  private lastPowerPushKind: 'none' | 'single' | 'batch' = 'none';
+  private lastPowerBatchModelIds: string[] = [];
+  private powerPushSeq = 0;
   private extractedRcSlots: ExtractedRcSlotPayload[] = [];
   private latestDynoOperatingPoint: DynoOperatingPointSnapshot | null = null;
   private latestMeasuredLoss: MeasuredLossSnapshot | null = null;
@@ -39,6 +48,9 @@ export class ThermalSimSnapshotHub {
       projectRevision: this.projectRevision,
       revision: this.revision,
       powerModels: this.powerModels,
+      lastPowerPushKind: this.lastPowerPushKind,
+      lastPowerBatchModelIds: this.lastPowerBatchModelIds,
+      powerPushSeq: this.powerPushSeq,
       extractedRcSlots: this.extractedRcSlots,
       latestDynoOperatingPoint: this.latestDynoOperatingPoint,
       latestMeasuredLoss: this.latestMeasuredLoss,
@@ -79,11 +91,17 @@ export class ThermalSimSnapshotHub {
     } else {
       this.powerModels = [cloned, ...this.powerModels].slice(0, 30);
     }
+    this.lastPowerPushKind = 'single';
+    this.lastPowerBatchModelIds = [];
+    this.powerPushSeq += 1;
     this.emit();
     return structuredClone(cloned);
   }
 
-  public pushPowerModelsBatch(models: PowerTempModel[]): PowerTempModel[] {
+  public pushPowerModelsBatch(
+    models: PowerTempModel[],
+    opts?: { triggerCompare?: boolean },
+  ): PowerTempModel[] {
     const pushed: PowerTempModel[] = [];
     for (let i = models.length - 1; i >= 0; i--) {
       const m = models[i];
@@ -100,6 +118,10 @@ export class ThermalSimSnapshotHub {
       }
       pushed.unshift(cloned);
     }
+    const shouldCompare = opts?.triggerCompare !== false && pushed.length >= 2;
+    this.lastPowerPushKind = shouldCompare ? 'batch' : pushed.length > 0 ? 'single' : 'none';
+    this.lastPowerBatchModelIds = shouldCompare ? pushed.map((m) => m.id) : [];
+    this.powerPushSeq += 1;
     this.emit();
     return structuredClone(pushed);
   }
@@ -152,12 +174,18 @@ export class ThermalSimSnapshotHub {
 
   public removePowerModel(id: string): void {
     this.powerModels = this.powerModels.filter((m) => m.id !== id);
+    this.lastPowerBatchModelIds = this.lastPowerBatchModelIds.filter((x) => x !== id);
+    if (this.lastPowerPushKind === 'batch' && this.lastPowerBatchModelIds.length < 2) {
+      this.lastPowerPushKind = this.powerModels.length > 0 ? 'single' : 'none';
+    }
     this.emit();
   }
 
   public clearPowerModels(): void {
     if (this.powerModels.length === 0) return;
     this.powerModels = [];
+    this.lastPowerPushKind = 'none';
+    this.lastPowerBatchModelIds = [];
     this.emit();
   }
 
@@ -182,6 +210,8 @@ export class ThermalSimSnapshotHub {
   public beginProject(): void {
     this.projectRevision++;
     this.powerModels = [];
+    this.lastPowerPushKind = 'none';
+    this.lastPowerBatchModelIds = [];
     this.extractedRcSlots = [];
     this.latestDynoOperatingPoint = null;
     this.latestMeasuredLoss = null;

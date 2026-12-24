@@ -107,6 +107,28 @@ export interface MosfetDevice {
   };
 }
 
+/**
+ * 单侧（上管 HS 或下管 LS）栅极驱动电流与电阻参数集（|Vgs| 上下管共用，不在此结构内）
+ */
+export interface SideGateDriveParams {
+  /** 恒流预驱拉电流 I_source (mA) — Min/Typ/Max */
+  iSourceMa: BoundedParam;
+  /** 恒流预驱灌电流 I_sink (mA) — Min/Typ/Max */
+  iSinkMa: BoundedParam;
+  /** 恒流模式外置栅极电阻 Rg_ext (Ω) — Min/Typ/Max */
+  rgExtCC: BoundedParam;
+  /** 恒流模式下拉内阻 R_pd (Ω) — Min/Typ/Max */
+  rPdCC: BoundedParam;
+  /** 电压源外部开通电阻 Rg_on (Ω) — Min/Typ/Max */
+  rgOn: BoundedParam;
+  /** 电压源外部关断电阻 Rg_off (Ω) — Min/Typ/Max */
+  rgOff: BoundedParam;
+  /** 电压源预驱拉电阻 Rdrv_on (Ω) — Min/Typ/Max */
+  rDrvOn: BoundedParam;
+  /** 电压源预驱灌电阻 Rdrv_off (Ω) — Min/Typ/Max */
+  rDrvOff: BoundedParam;
+}
+
 export interface OperatingConfig {
   dynoModulation?: import('../../shared/modulation').ModulationPoint;
   topology: TopologyType;
@@ -138,7 +160,7 @@ export interface OperatingConfig {
   driveMode: DriveMode;
   /** 栅极驱动电压配置模式：MANUAL 手动三值 | VBUS_CLAMP 随 Vbus 稳压管钳位联动 */
   vgsDriveMode?: VgsDriveMode;
-  /** 栅极驱动电压 |Vgs| (V) — Min(最劣导通/开关) / Typ / Max(最快开通/最小损耗) */
+  /** 栅极驱动电压 |Vgs| (V) — Min(最劣导通/开关) / Typ / Max(最快开通/最小损耗)，上下管共用 */
   vgs: BoundedParam;
   /** 随 Vbus 钳位联动时的稳压管钳位电压 V_zener (V) — Min/Typ/Max */
   vgsClampZener?: BoundedParam;
@@ -146,22 +168,24 @@ export interface OperatingConfig {
   vgsClampDropV?: number;
   /** 随 Vbus 钳位联动时的电阻分压系数 k_div (0.05 ~ 1.0，默认 1.0 直拉) */
   vgsClampDivider?: number;
-  /** 恒流预驱拉电流 I_source (mA) — Min/Typ/Max */
+  /** 恒流预驱拉电流 I_source (mA) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   iSourceMa: BoundedParam;
-  /** 恒流预驱灌电流 I_sink (mA) — Min/Typ/Max */
+  /** 恒流预驱灌电流 I_sink (mA) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   iSinkMa: BoundedParam;
-  /** 恒流模式外置栅极电阻 Rg_ext (Ω) — Min/Typ/Max */
+  /** 恒流模式外置栅极电阻 Rg_ext (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rgExtCC: BoundedParam;
-  /** 恒流模式下拉内阻 R_pd (Ω) — Min/Typ/Max */
+  /** 恒流模式下拉内阻 R_pd (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rPdCC: BoundedParam;
-  /** 电压源外部开通电阻 Rg_on (Ω) — Min/Typ/Max */
+  /** 电压源外部开通电阻 Rg_on (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rgOn: BoundedParam;
-  /** 电压源外部关断电阻 Rg_off (Ω) — Min/Typ/Max */
+  /** 电压源外部关断电阻 Rg_off (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rgOff: BoundedParam;
-  /** 电压源预驱拉电阻 Rdrv_on (Ω) — Min/Typ/Max */
+  /** 电压源预驱拉电阻 Rdrv_on (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rDrvOn: BoundedParam;
-  /** 电压源预驱灌电阻 Rdrv_off (Ω) — Min/Typ/Max */
+  /** 电压源预驱灌电阻 Rdrv_off (Ω) — Min/Typ/Max（桥式拓扑下作为上管 HS 参数） */
   rDrvOff: BoundedParam;
+  /** 半桥 / 三相桥拓扑下的下管 (LS) 独立栅极驱动参数（缺省时与上管 HS 一致） */
+  lowSideGateDrive?: SideGateDriveParams;
   /** 固定结温 Tj (°C) — Min(低温最小损耗) / Typ / Max(高温最劣 WCCA) */
   tj: BoundedParam;
   /** 规格书缺失 Max/Min 时的默认兜底倍率 */

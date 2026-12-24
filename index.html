@@ -2330,12 +2330,12 @@
 
         <!-- Pinned 6-Tab Underline Switcher -->
         <div role="tablist" aria-label="MOS 热仿真工作区" class="grid grid-cols-6 gap-1 border-b border-line mb-2.5 shrink-0">
-          <button id="thermalTabDeconvBtn" type="button" role="tab" aria-selected="true" title="1. 热阻反演与 LTspice .subckt 网表校验" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">1. 热阻</button>
-          <button id="thermalTabDptBtn" type="button" role="tab" aria-selected="false" title="2. DPT 单脉冲抓窗核查与双阈值死区实测（多温仅显示最低温）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">2. DPT</button>
+          <button id="thermalTabDeconvBtn" type="button" role="tab" aria-selected="true" title="1. 热阻反演与 LTspice .subckt 网表校验" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">1. 热阻反演</button>
+          <button id="thermalTabDptBtn" type="button" role="tab" aria-selected="false" title="2. 开关复核：单脉冲抓窗核查与双阈值死区实测（多温仅显示最低温）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">2. 开关复核</button>
           <button id="thermalTabFocBtn" type="button" role="tab" aria-selected="false" title="3. 单桥臂实测功耗分析（固定占空比 / FOC-A相，支持全波形与 X1-X2 选区，前台仅显示最低温）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">3. 单桥臂功耗<span id="thermTabBadgeFoc" class="hidden"></span></button>
-          <button id="thermalTabLossBtn" type="button" role="tab" aria-selected="false" title="4. 多温步进分项功耗汇总、纯功率波形直提 P(T) 与 .lib 导出" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">4. 损耗</button>
-          <button id="thermalTabSoaBtn" type="button" role="tab" aria-selected="false" title="5. Dynamic SOA 对数轨迹安全裕量评估" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">5. SOA</button>
-          <button id="thermalTabMultiSourceBtn" type="button" role="tab" aria-selected="false" title="6. 多热源电热耦合仿真（四管全桥 / 六管 FOC · 4阶结到焊盘 RC · P(T) 电热闭环）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">6. 多热源仿真</button>
+          <button id="thermalTabLossBtn" type="button" role="tab" aria-selected="false" title="4. 多温损耗建模：步进分项功耗汇总、纯功率直提 P(T)、选型台多温导入与 .lib 导出" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">4. 多温损耗建模</button>
+          <button id="thermalTabMultiSourceBtn" type="button" role="tab" aria-selected="false" title="5. 多热源电热耦合仿真（四管全桥 / 六管 FOC / 独立 RC 矩阵 · 4阶结到焊盘 RC · 多 MOS 同板对比）" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">5. 多热源仿真</button>
+          <button id="thermalTabSoaBtn" type="button" role="tab" aria-selected="false" title="6. Dynamic SOA 对数轨迹安全裕量评估" class="wvp-thermal-tab py-1.5 px-2 text-xs cursor-pointer truncate">6. SOA 评估</button>
         </div>
 
         <!-- Workbench Body (2-column split on wide modal, 1-column scroll on narrow/docked) -->
@@ -2370,7 +2370,7 @@
                       </div>
                     </div>
                     <p class="text-[10.5px] text-fg-muted leading-snug">
-                      若需在「6. 多热源仿真」串联 4 阶结→焊盘 RC 同时查看焊盘温度与结温，请选择「芯片焊盘 / 旁侧PCB → 环境」。
+                      若需在「5. 多热源仿真」串联 4 阶结→焊盘 RC 同时查看焊盘温度与结温，请选择「芯片焊盘 / 旁侧PCB → 环境」。
                     </p>
                   </div>
 
@@ -2590,7 +2590,7 @@
                       <button id="thermCopySpiceBtn" type="button" class="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-fg rounded-xs text-[11px] cursor-pointer">复制 SPICE</button>
                       <button id="thermDownloadSpiceBtn" type="button" class="px-2 py-0.5 bg-elevated hover:bg-hover border border-line text-cyan-300 rounded-xs text-[11px] cursor-pointer">下载 .lib</button>
                       <button id="thermApplyToSimBtn" type="button" class="px-2 py-0.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-600/60 text-emerald-200 rounded-xs text-[11px] cursor-pointer">应用到 Tj 仿真</button>
-                      <button id="thermSendRcToMultiSimBtn" type="button" class="px-2 py-0.5 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[11px] cursor-pointer" title="将当前反演提取的 Cauer RC 送入「6. 多热源仿真」的物理耦合 RC 焊盘网络">填入耦合 RC 焊盘</button>
+                      <button id="thermSendRcToMultiSimBtn" type="button" class="px-2 py-0.5 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[11px] cursor-pointer" title="将当前反演提取的 Cauer RC 送入「5. 多热源仿真」的物理耦合 RC 焊盘网络">填入耦合 RC 焊盘</button>
                       <button id="thermInjectSmoothBtn" type="button" class="wvp-btn px-2 py-0.5 rounded-xs text-[11px] cursor-pointer">注入平滑拟合曲线</button>
                       <button id="thermTriggerWatchBtn" type="button" class="px-2 py-0.5 bg-accent/10 hover:bg-accent/20 border border-cyan-600/50 text-cyan-300 font-mono text-[10px] rounded-xs cursor-pointer">联动 Watch LTspice</button>
                     </div>
@@ -2809,7 +2809,7 @@
                       <button id="thermLossBreakdownLibCopyBtn" type="button" disabled class="px-2 py-1 bg-elevated hover:bg-hover disabled:opacity-40 border border-line text-fg rounded-xs text-[10px] cursor-pointer disabled:cursor-not-allowed">复制 .lib</button>
                       <button id="thermLossBreakdownLibDownloadBtn" type="button" disabled class="px-2 py-1 bg-elevated hover:bg-hover disabled:opacity-40 border border-line text-emerald-300 rounded-xs text-[10px] cursor-pointer disabled:cursor-not-allowed">下载 .lib</button>
                       <label class="text-[10px]">单点 Tj °C <input id="lossTestTj" type="number" step="any" placeholder="必填" class="w-16 bg-well border border-line"/></label>
-                      <button id="thermSendLossModelToMultiSimBtn" type="button" class="px-2 py-1 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[10px] cursor-pointer" title="将本页提取的多温 P(T) 功耗模型送入「6. 多热源仿真」">发送到多热源仿真</button>
+                      <button id="thermSendLossModelToMultiSimBtn" type="button" class="px-2 py-1 bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-600/60 text-cyan-200 rounded-xs text-[10px] cursor-pointer" title="将本页提取的多温 P(T) 功耗模型送入「5. 多热源仿真」">发送到多热源仿真</button>
                     </div>
                   </div>
                   <div id="thermLossBreakdownLibSummary" class="text-[10px] font-mono text-fg-secondary tabular-nums">点击「同步 / 计算多温损耗与 .lib」后自动按整周期分项防重复计入导出。</div>
@@ -3482,24 +3482,21 @@
                 <div class="thermal-kpi-sticky space-y-2 font-mono text-[11px] tabular-nums">
                   <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <div class="bg-well border border-line p-2 rounded-sm">
-                      <div class="text-[9px] text-fg-muted">E_on (开通含续流 / 均功)</div>
-                      <div id="dptKpiEon" class="text-emerald-300 font-semibold mt-0.5">--</div>
-                      <div id="dptKpiPonAvg" class="text-[10px] text-fg-secondary mt-0.5">均功 --</div>
+                      <div class="text-[9px] text-fg-muted">开通均功 (含续流 / 净)</div>
+                      <div id="dptKpiPonAvg" class="text-emerald-300 font-semibold mt-0.5">均功 --</div>
                     </div>
                     <div class="bg-well border border-line p-2 rounded-sm">
-                      <div class="text-[9px] text-fg-muted">E_off (关断含续流 / 均功)</div>
-                      <div id="dptKpiEoff" class="text-fg font-semibold mt-0.5">--</div>
-                      <div id="dptKpiPoffAvg" class="text-[10px] text-fg-secondary mt-0.5">均功 --</div>
+                      <div class="text-[9px] text-fg-muted">关断均功 (含续流)</div>
+                      <div id="dptKpiPoffAvg" class="text-fg font-semibold mt-0.5">均功 --</div>
                     </div>
                     <div class="bg-well border border-line p-2 rounded-sm">
-                      <div class="text-[9px] text-fg-muted">Cond (导通能量 / 均功)</div>
-                      <div id="dptKpiEcond" class="text-teal-300 font-semibold mt-0.5">--</div>
-                      <div id="dptKpiPcondAvg" class="text-[10px] text-fg-secondary mt-0.5">均功 --</div>
+                      <div class="text-[9px] text-fg-muted">导通均功</div>
+                      <div id="dptKpiPcondAvg" class="text-teal-300 font-semibold mt-0.5">均功 --</div>
                     </div>
                     <div class="bg-well border border-line p-2 rounded-sm">
-                      <div class="text-[9px] text-fg-muted">Irr / Qrr / Erec (均功)</div>
+                      <div class="text-[9px] text-fg-muted">Irr / Qrr (恢复均功)</div>
                       <div id="dptKpiQrr" class="text-pink-300 font-semibold mt-0.5">--</div>
-                      <div id="dptKpiPrecAvg" class="text-[10px] text-fg-secondary mt-0.5">均功 --</div>
+                      <div id="dptKpiPrecAvg" class="text-[10px] text-fg-secondary mt-0.5">恢复均功 --</div>
                     </div>
                   </div>
                   <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">

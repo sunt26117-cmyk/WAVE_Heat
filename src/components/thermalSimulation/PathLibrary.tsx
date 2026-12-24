@@ -335,7 +335,7 @@ function PathLibrary({ channels, fit, open }: Props) {
             type="button"
             onClick={() => push(list)}
             disabled={!list.length}
-            title="将模型库全部路径推送到「6. 多热源仿真」的独立 RC 矩阵"
+            title="将模型库全部路径推送到「5. 多热源仿真」的独立 RC 矩阵"
             className="wvp-btn-primary inline-flex items-center gap-1 px-2.5 py-1 rounded-xs text-[11px] font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
           >
             <Send className="w-3 h-3" />
