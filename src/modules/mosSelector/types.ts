@@ -72,6 +72,7 @@ export interface MosfetDevice {
     rg_int_Ohm?: TripletValue;
   };
   dynamic_params: {
+    switching_curves?: import('./physics/switchingCurves').SwitchingCurves;
     test_cond?: {
       vds_V?: number | null;
       id_A?: number | null;
@@ -180,6 +181,7 @@ export interface ResolvedTriplet {
 }
 
 export interface ResolvedMosParams {
+  curves?: MosfetDevice['dynamic_params']['switching_curves'];
   vth: ResolvedTriplet;
   vpl: ResolvedTriplet;
   rgInt: ResolvedTriplet;

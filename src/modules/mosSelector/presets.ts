@@ -61,6 +61,9 @@ export const AI_EXTRACTION_PROMPT = `你是一名资深汽车电子硬件工程�
 6. PMOS 规则：若为 P 沟道器件，channel_type 必须填 "P-Channel"；规格书中的负号（如 -40V、-10V、-1.5V）可直接保留或取正幅值，导入器会自动按幅值规范化；若 PMOS 仅用于防反接/常通直通，未给出的动态开关参数可安全填 null。请同时提取额定绝对最大栅源电压 vgs_max_V（如 16 或 20）。
 7. 将所有未在规格书中找到而填 null 的字段路径列出在 extraction_audit.missing_fields 中。
 
+8. dynamic_params.switching_curves 仅录入图中可读的典型点。crss_pF、coss_pF、ciss_pF 均为 [[Vds(V),电容(pF)], ...]，按对数坐标实际刻度读取，低压拐点加密，尽量覆盖零压至测试电压及应用电压。qoss_test_V 填 Qoss 的实际测试电压。
+9. transfer 按相同 Vds 的转移特性逐温度提取，格式 [{"tj_C":25,"points":[[Id(A),Vgs(V)], ...]}]。包含 25°C、尽量接近零电流的起点及测试电流。pre_miller_nC 为测试条件下米勒平台前的 [[Vgs(V),Qg(nC)], ...]，不含平台水平段。各曲线至少两点，横坐标递增，转移和电荷曲线纵坐标递增。无图或看不清时填 []，请在 notes 记录读图条件，严禁虚构曲线。
+
 【目标 JSON 模板】
 {
   "schema_version": "2.0.0",
@@ -95,6 +98,10 @@ export const AI_EXTRACTION_PROMPT = `你是一名资深汽车电子硬件工程�
     "test_cond": { "vds_V": 20, "id_A": 60, "vgs_V": 10 },
     "qg_total_nC": { "min": null, "typ": 68, "max": 90 },
     "qgs_nC":      { "min": null, "typ": 18, "max": null },
+    "switching_curves": {
+      "crss_pF": [], "coss_pF": [], "ciss_pF": [],
+      "qoss_test_V": null, "transfer": [], "pre_miller_nC": []
+    },
     "qgs2_nC":     { "min": null, "typ": 7.5, "max": null },
     "qgd_nC":      { "min": null, "typ": 14, "max": 21 },
     "qoss_nC":     { "min": null, "typ": 52, "max": null },

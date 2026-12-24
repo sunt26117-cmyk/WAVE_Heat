@@ -1,3 +1,4 @@
+import { readCurves, type SwitchingCurves } from '../../modules/mosSelector/physics/switchingCurves';
 import { useMemo, useState } from 'react';
 import { Copy, Check, Download, Plus, Trash2, Upload, CopyPlus, RotateCcw } from 'lucide-react';
 import type { MosfetDevice, OperatingConfig, RdsOnPoint, RdsTempPoint } from '../../modules/mosSelector/types';
@@ -512,7 +513,7 @@ export function LibraryTab({
             第一步：复制 AI 规格书提取 Prompt
           </h2>
           <p className="text-xs text-fg-muted leading-relaxed">
-            将 MOSFET PDF 规格书与下方防幻觉 Prompt 发给任意 AI，即可输出完全兼容本工具 v2.0.0 Schema 的 JSON（缺失项自动填 null）。
+            将 MOSFET PDF 规格书与下方防幻觉 Prompt 发给任意 AI，即可输出完全兼容本工具 v2.0.0 Schema 的 JSON（含可选开关曲线，缺失曲线填 []）。
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -1011,6 +1012,16 @@ export function LibraryTab({
           </div>
         </div>
 
+        {!isActivePmos && (
+          <CurveEditor
+            key={activeIdx + JSON.stringify(resolved.curves)}
+            curves={resolved.curves}
+            save={switching_curves => onUpdateDevice(activeIdx, {
+              ...mos, dynamic_params: { ...mos.dynamic_params, switching_curves },
+            })}
+          />
+        )}
+
         {/* Rds(on) 离散表与温度曲线（可增删改） */}
         <div className="grid grid-cols-1 xl:grid-cols-[1.55fr_1fr] gap-4">
           <div className="space-y-2">
@@ -1244,5 +1255,69 @@ export function LibraryTab({
         </div>
       </section>
     </div>
+  );
+}
+
+
+function CurveEditor({ curves, save }: {
+  curves?: SwitchingCurves;
+  save: (value?: SwitchingCurves) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const rows = [
+    ['Crss', 'Vds (V)', 'pF', curves?.crss_pF],
+    ['Coss', 'Vds (V)', 'pF', curves?.coss_pF],
+    ['Ciss', 'Vds (V)', 'pF', curves?.ciss_pF],
+    ['平台前 Qg', 'Vgs (V)', 'nC', curves?.pre_miller_nC],
+    ...(curves?.transfer ?? []).map(row => [`转移特性 · ${row.tj_C} °C`, 'Id (A)', 'Vgs (V)', row.points]),
+  ] as [string, string, string, [number, number][] | undefined][];
+  const start = () => {
+    setError('');
+    setDraft(JSON.stringify({
+      crss_pF: [], coss_pF: [], ciss_pF: [], qoss_test_V: null,
+      transfer: [], pre_miller_nC: [], ...curves,
+    }, null, 2));
+  };
+  const apply = () => {
+    try {
+      save(readCurves(JSON.parse(draft ?? '')));
+      setDraft(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+  return (
+    <section className="space-y-2 rounded border border-line p-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold text-fg">开关特性曲线 · 典型值</h3>
+        {draft === null && <button className="text-accent" onClick={start}>编辑曲线 JSON</button>}
+      </div>
+      <p className="text-fg-secondary">WCCA 自动采用覆盖工况的曲线，缺项沿用参数估算。Qoss 测试电压为 {curves?.qoss_test_V ? curves.qoss_test_V + ' V' : '动态测试 Vds（默认）'}。</p>
+      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+        {rows.map(([name,x,y,data]) => (
+          <details key={name} className="rounded border border-line px-2 py-1.5">
+            <summary className="cursor-pointer">{name} · {data ? data.length + ' 点' : '未提供'}</summary>
+            <div className="max-h-44 overflow-auto">
+              <table className="w-full text-right tabular-nums">
+                <thead><tr><th>{x}</th><th>{y}</th></tr></thead>
+                <tbody>{data?.map(([a,b]) => <tr key={a}><td>{a}</td><td>{b}</td></tr>)}</tbody>
+              </table>
+            </div>
+          </details>
+        ))}
+        {!curves?.transfer && <span className="p-2 text-fg-secondary">Id–Vgs 转移特性 · 未提供</span>}
+      </div>
+      {draft !== null && <>
+        <p>仅编辑 switching_curves 对象。电容填 [Vds, pF]，平台前电荷填 [Vgs, nC]，转移特性按温度填 {'{"tj_C":25,"points":[[Id,Vgs], …]}'}。各曲线用 [] 清空。</p>
+        <textarea aria-label="开关特性曲线 JSON" className="w-full rounded border border-line bg-elevated p-2 font-mono" rows={12}
+          value={draft} onChange={e => setDraft(e.target.value)} />
+        {error && <p role="alert" className="text-rose-600">{error}</p>}
+        <div className="flex gap-4">
+          <button className="text-accent" onClick={apply}>应用曲线</button>
+          <button onClick={() => setDraft(null)}>取消</button>
+        </div>
+      </>}
+    </section>
   );
 }

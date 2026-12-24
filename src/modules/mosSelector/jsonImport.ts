@@ -1,3 +1,4 @@
+import { readCurves } from './physics/switchingCurves';
 import type { MosfetDevice, RdsOnPoint, RdsTempPoint, TripletValue } from './types';
 import {
   isPmosDevice,
@@ -253,6 +254,7 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
       ),
     },
     dynamic_params: {
+      switching_curves: readCurves(rawDyn.switching_curves),
       test_cond: {
         vds_V: absOrNull(toNumOrNull(pickKey(rawDynCond, ['vds_V', 'vds', 'Vds']))),
         id_A: absOrNull(toNumOrNull(pickKey(rawDynCond, ['id_A', 'id', 'Id']))),
@@ -599,7 +601,12 @@ export function parseImportedMosJson(rawInput: string): ParseResult {
       };
     }
 
-    const normalized = normalizeMosfetDevice(item);
+    let normalized: MosfetDevice;
+    try {
+      normalized = normalizeMosfetDevice(item);
+    } catch (error) {
+      return { devices: [], warnings, error: `第 ${i+1} 条器件曲线无效，${String(error)}` };
+    }
     const key = normalized.meta.part_number.toLowerCase();
     const existingIdx = seenParts.get(key);
     if (existingIdx !== undefined) {

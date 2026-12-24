@@ -1,3 +1,4 @@
+import { readCurves } from './physics/switchingCurves';
 import type {
   MosfetDevice,
   MosfetWccaProject,
@@ -107,6 +108,13 @@ export function parseProjectJson(rawText: string): {
     return { project: null, error: '工程文件中的器件数据格式无效（缺少型号或 Rds(on) 表）。' };
   }
 
+  try {
+    for (const device of validDevices) {
+      readCurves(device.dynamic_params?.switching_curves);
+    }
+  } catch (error) {
+    return { project: null, error: '工程中的开关曲线无效，' + String(error) };
+  }
   const normalizedConfig = normalizeOperatingConfig(obj.config);
   const metaRaw = (obj.projectMeta || {}) as Record<string, unknown>;
   const sweepRaw = (obj.sweepRange || {}) as Record<string, unknown>;
