@@ -110,10 +110,16 @@ export function parseProjectJson(rawText: string): {
 
   try {
     for (const device of validDevices) {
-      readCurves(device.dynamic_params?.switching_curves);
+      if (device.dynamic_params) {
+        device.dynamic_params.switching_curves = readCurves(
+          device.dynamic_params.switching_curves,
+          { partNumber: device.meta?.part_number },
+        );
+      }
     }
   } catch (error) {
-    return { project: null, error: '工程中的开关曲线无效，' + String(error) };
+    const msg = error instanceof Error ? error.message : String(error);
+    return { project: null, error: `工程中的开关曲线无效：${msg}` };
   }
   const normalizedConfig = normalizeOperatingConfig(obj.config);
   const metaRaw = (obj.projectMeta || {}) as Record<string, unknown>;

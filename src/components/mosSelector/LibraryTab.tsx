@@ -1015,10 +1015,14 @@ export function LibraryTab({
         {!isActivePmos && (
           <CurveEditor
             key={activeIdx + JSON.stringify(resolved.curves)}
+            partNumber={mos.meta.part_number}
             curves={resolved.curves}
-            save={switching_curves => onUpdateDevice(activeIdx, {
-              ...mos, dynamic_params: { ...mos.dynamic_params, switching_curves },
-            })}
+            save={(switching_curves) =>
+              onUpdateDevice(activeIdx, {
+                ...mos,
+                dynamic_params: { ...mos.dynamic_params, switching_curves },
+              })
+            }
           />
         )}
 
@@ -1259,7 +1263,12 @@ export function LibraryTab({
 }
 
 
-function CurveEditor({ curves, save }: {
+function CurveEditor({
+  partNumber,
+  curves,
+  save,
+}: {
+  partNumber: string;
   curves?: SwitchingCurves;
   save: (value?: SwitchingCurves) => void;
 }) {
@@ -1269,55 +1278,220 @@ function CurveEditor({ curves, save }: {
     ['Crss', 'Vds (V)', 'pF', curves?.crss_pF],
     ['Coss', 'Vds (V)', 'pF', curves?.coss_pF],
     ['Ciss', 'Vds (V)', 'pF', curves?.ciss_pF],
-    ['平台前 Qg', 'Vgs (V)', 'nC', curves?.pre_miller_nC],
-    ...(curves?.transfer ?? []).map(row => [`转移特性 · ${row.tj_C} °C`, 'Id (A)', 'Vgs (V)', row.points]),
+    ['平台前 Qg (单曲线)', 'Vgs (V)', 'nC', curves?.pre_miller_nC],
+    ...(curves?.transfer ?? []).map((row) => [
+      `转移特性 · ${row.tj_C} °C`,
+      'Id (A)',
+      'Vgs (V)',
+      row.points,
+    ]),
   ] as [string, string, string, [number, number][] | undefined][];
+
+  const vthRows = curves?.vth_vs_tj ?? [];
+  const gateSets = curves?.gate_charge_sets ?? [];
+
   const start = () => {
     setError('');
-    setDraft(JSON.stringify({
-      crss_pF: [], coss_pF: [], ciss_pF: [], qoss_test_V: null,
-      transfer: [], pre_miller_nC: [], ...curves,
-    }, null, 2));
+    setDraft(
+      JSON.stringify(
+        {
+          crss_pF: [],
+          coss_pF: [],
+          ciss_pF: [],
+          qoss_test_V: null,
+          transfer: [],
+          pre_miller_nC: [],
+          vth_vs_tj: [],
+          gate_charge_sets: [],
+          ...curves,
+        },
+        null,
+        2,
+      ),
+    );
   };
   const apply = () => {
     try {
-      save(readCurves(JSON.parse(draft ?? '')));
+      const parsed = JSON.parse(draft ?? '');
+      const validated = readCurves(parsed, { partNumber });
+      save(validated);
+      setError('');
       setDraft(null);
     } catch (err) {
-      setError(String(err));
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
   return (
-    <section className="space-y-2 rounded border border-line p-3 text-xs">
+    <section className="space-y-2.5 rounded border border-line p-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-semibold text-fg">开关特性曲线 · 典型值</h3>
-        {draft === null && <button className="text-accent" onClick={start}>编辑曲线 JSON</button>}
+        <h3 className="font-semibold text-fg">开关特性曲线 · 典型值与温度阈值</h3>
+        {draft === null && (
+          <button type="button" className="text-accent hover:underline cursor-pointer" onClick={start}>
+            编辑曲线 JSON
+          </button>
+        )}
       </div>
-      <p className="text-fg-secondary">WCCA 自动采用覆盖工况的曲线，缺项沿用参数估算。Qoss 测试电压为 {curves?.qoss_test_V ? curves.qoss_test_V + ' V' : '动态测试 Vds（默认）'}。</p>
+      <p className="text-fg-secondary">
+        WCCA 自动采用覆盖工况的曲线，缺项沿用参数估算。Qoss 测试电压为{' '}
+        {curves?.qoss_test_V ? curves.qoss_test_V + ' V' : '动态测试 Vds（默认）'}。
+      </p>
+
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-        {rows.map(([name,x,y,data]) => (
-          <details key={name} className="rounded border border-line px-2 py-1.5">
-            <summary className="cursor-pointer">{name} · {data ? data.length + ' 点' : '未提供'}</summary>
-            <div className="max-h-44 overflow-auto">
+        {rows.map(([name, x, y, data]) => {
+          const spanText =
+            data && data.length >= 2
+              ? ` · ${data[0][0]}–${data[data.length - 1][0]} ${x.split(' ')[0]}`
+              : '';
+          return (
+            <details key={name} className="rounded border border-line px-2 py-1.5">
+              <summary className="cursor-pointer">
+                {name} · {data ? `${data.length} 点${spanText}` : '未提供'}
+              </summary>
+              <div className="max-h-44 overflow-auto mt-1">
+                <table className="w-full text-right tabular-nums">
+                  <thead>
+                    <tr className="text-fg-secondary border-b border-line">
+                      <th className="py-0.5 pr-2">{x}</th>
+                      <th className="py-0.5">{y}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data?.map(([a, b]) => (
+                      <tr key={a}>
+                        <td className="py-0.5 pr-2">{a}</td>
+                        <td className="py-0.5">{b}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          );
+        })}
+
+        {/* Vth(Tj) 温度阈值表 */}
+        <details className="rounded border border-line px-2 py-1.5">
+          <summary className="cursor-pointer">
+            Vth–Tj 阈值温度曲线 ·{' '}
+            {vthRows.length
+              ? `${vthRows.length} 温点 (${vthRows[0].tj_C}–${vthRows[vthRows.length - 1].tj_C} °C)`
+              : '未提供'}
+          </summary>
+          {vthRows.length > 0 && (
+            <div className="max-h-44 overflow-auto mt-1">
               <table className="w-full text-right tabular-nums">
-                <thead><tr><th>{x}</th><th>{y}</th></tr></thead>
-                <tbody>{data?.map(([a,b]) => <tr key={a}><td>{a}</td><td>{b}</td></tr>)}</tbody>
+                <thead>
+                  <tr className="text-fg-secondary border-b border-line">
+                    <th className="py-0.5 pr-2">Tj (°C)</th>
+                    <th className="py-0.5 pr-2">Min (V)</th>
+                    <th className="py-0.5 pr-2">Typ (V)</th>
+                    <th className="py-0.5">Max (V)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {vthRows.map((row) => (
+                    <tr key={row.tj_C}>
+                      <td className="py-0.5 pr-2">{row.tj_C}</td>
+                      <td className="py-0.5 pr-2">{row.min ?? '—'}</td>
+                      <td className="py-0.5 pr-2">{row.typ ?? '—'}</td>
+                      <td className="py-0.5">{row.max ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
               </table>
             </div>
-          </details>
-        ))}
+          )}
+        </details>
+
         {!curves?.transfer && <span className="p-2 text-fg-secondary">Id–Vgs 转移特性 · 未提供</span>}
       </div>
-      {draft !== null && <>
-        <p>仅编辑 switching_curves 对象。电容填 [Vds, pF]，平台前电荷填 [Vgs, nC]，转移特性按温度填 {'{"tj_C":25,"points":[[Id,Vgs], …]}'}。各曲线用 [] 清空。</p>
-        <textarea aria-label="开关特性曲线 JSON" className="w-full rounded border border-line bg-elevated p-2 font-mono" rows={12}
-          value={draft} onChange={e => setDraft(e.target.value)} />
-        {error && <p role="alert" className="text-rose-600">{error}</p>}
-        <div className="flex gap-4">
-          <button className="text-accent" onClick={apply}>应用曲线</button>
-          <button onClick={() => setDraft(null)}>取消</button>
+
+      {/* 分组栅电荷曲线 gate_charge_sets */}
+      <div className="space-y-1.5 pt-1 border-t border-line/70">
+        <div className="text-[11.5px] font-medium text-fg-secondary">
+          分组栅电荷曲线 (gate_charge_sets · 单位: Vgs [V], Qg / Qgd [nC]) ·{' '}
+          {gateSets.length > 0 ? `共 ${gateSets.length} 组` : '未提供'}
         </div>
-      </>}
+        {gateSets.length > 0 && (
+          <div className="grid gap-2 sm:grid-cols-2">
+            {gateSets.map((set) => {
+              const firstV = set.points[0]?.[0];
+              const lastV = set.points[set.points.length - 1]?.[0];
+              const key = `${set.tj_C}_${set.id_A}_${set.vds_V}`;
+              return (
+                <details key={key} className="rounded border border-line px-2 py-1.5">
+                  <summary className="cursor-pointer font-mono text-[11px]">
+                    Tj={set.tj_C}°C · Vds={set.vds_V}V · Id={set.id_A}A · Vpl={set.plateau_V}V ·
+                    Qgd={set.qgd_nC != null ? `${set.qgd_nC} nC` : 'null'} · {set.points.length} 点
+                    ({firstV}–{lastV} V)
+                  </summary>
+                  <div className="max-h-44 overflow-auto mt-1">
+                    <table className="w-full text-right tabular-nums">
+                      <thead>
+                        <tr className="text-fg-secondary border-b border-line">
+                          <th className="py-0.5 pr-2">Vgs (V)</th>
+                          <th className="py-0.5">Qg (nC)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {set.points.map(([v, q]) => (
+                          <tr key={v}>
+                            <td className="py-0.5 pr-2">{v}</td>
+                            <td className="py-0.5">{q}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {draft !== null && (
+        <div className="space-y-2 pt-1">
+          <p className="text-fg-secondary leading-relaxed">
+            仅编辑 switching_curves 对象：电容填 [Vds, pF]，平台前电荷填 [Vgs, nC]，转移特性填{' '}
+            {'{"tj_C":25,"points":[[Id,Vgs],…]}'}，温度阈值填{' '}
+            {'{"tj_C":25,"min":2.4,"typ":3,"max":3.6}'}，分组栅电荷填{' '}
+            {'{"tj_C":25,"id_A":20,"vds_V":20,"plateau_V":4.35,"points":[[Vgs,Qg],…],"qgd_nC":3}'}
+            （末点须与 plateau_V 相符）。各曲线用 [] 清空。
+          </p>
+          <textarea
+            aria-label="开关特性曲线 JSON"
+            className="w-full rounded border border-line bg-elevated p-2 font-mono text-[11px]"
+            rows={14}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          {error && (
+            <p role="alert" className="text-rose-600 dark:text-rose-400 font-mono text-[11px]">
+              {error}
+            </p>
+          )}
+          <div className="flex gap-4">
+            <button
+              type="button"
+              className="text-accent font-medium hover:underline cursor-pointer"
+              onClick={apply}
+            >
+              应用曲线
+            </button>
+            <button
+              type="button"
+              className="text-fg-secondary hover:text-fg cursor-pointer"
+              onClick={() => {
+                setError('');
+                setDraft(null);
+              }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

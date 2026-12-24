@@ -812,7 +812,7 @@ export function buildWccaReportSheets(
 
   // Sheet 7: 主器件功耗公式与分步校核（Max / Typ / Min）
   const s7: CellInput[][] = [
-    H(['通道', '步骤', '计算项目', '公式', '数值代入过程', '结果']),
+    H(['通道', '步骤', '计算项目', '公式', '数值代入过程', '结果', '来源与审计备注']),
   ];
   const activeRes = evaluateDevice(activeMos, cfg);
   if (!activeRes.error && activeRes.max && activeRes.typ && activeRes.min) {
@@ -822,12 +822,28 @@ export function buildWccaReportSheets(
       ['Min (最小功耗)', activeRes.min],
     ] as const) {
       for (const step of ch.steps) {
-        s7.push([label, step.stepNo, step.title, step.formula, step.substitution, step.resultText]);
+        s7.push([
+          label,
+          step.stepNo,
+          step.title,
+          step.formula,
+          step.substitution,
+          step.resultText,
+          step.note ?? '',
+        ]);
       }
     }
     if (activeRes.st && activeRes.st.applicable) {
       for (const step of activeRes.st.steps) {
-        s7.push(['直通WCCA校验', step.stepNo, step.title, step.formula, step.substitution, step.resultText]);
+        s7.push([
+          '直通WCCA校验',
+          step.stepNo,
+          step.title,
+          step.formula,
+          step.substitution,
+          step.resultText,
+          step.note ?? '',
+        ]);
       }
     }
   }

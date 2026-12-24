@@ -235,6 +235,7 @@ export interface ResolvedMosParams {
   testCondDiode: {
     if_A: number;
   };
+  qgs2SourceDesc?: string;
   missingCritical: string[];
 }
 
@@ -276,6 +277,10 @@ export interface GateDriveResult {
   /** 并联栅极驱动模式及单管等效分流倍数（1 = 独立驱动或单颗；N = N 颗共用一路预驱） */
   parallelGateDriveMode?: ParallelGateDriveMode;
   gateShareFactor?: number;
+  /** 实际使用的阈值角点、来源及是否命中 Vth-Tj 温度曲线 */
+  vthCornerUsed?: EvalChannel;
+  vthFromCurve?: boolean;
+  vthSourceDesc?: string;
   /** 便于校核展示所选用的外部驱动参数值 */
   usedParamsDesc: string;
 }

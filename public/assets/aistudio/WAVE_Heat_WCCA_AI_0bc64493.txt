@@ -1,0 +1,191 @@
+WAVE_Heat｜MOS 选型台 WCCA 开关损耗改造任务书
+供接手代码的 AI 直接使用 · 基线 a3b2bb8
+
+仓库 https://github.com/sunt26117-cmyk/WAVE_Heat
+器件 BUK7Q6R0-40H，Nexperia，2025-05-07 版
+规格书 https://assets.nexperia.com/documents/data-sheet/BUK7Q6R0-40H.pdf
+
+请在当前版本定位下列函数，按本文步骤完成代码、器件库、导入模板、计算审计和测试。下文给出可复用的 TypeScript 核心函数和接线步骤。行号仅供定位，合入时以函数名为准。
+
+一、用真实输入复现问题
+
+将这个局部 JSON 合并到对应器件，保留原始电容曲线和其余参数。数据来自用户的读图结果，仅用于复现。Vds=8 V 的转移特性与 Vds=20 V 的栅极电荷测试条件不同。
+
+{
+  "static_params": {
+    "vgs_th_V": {"min":2.4,"typ":3,"max":3.6},
+    "vgs_plateau_V": {"min":null,"typ":4.35,"max":null}
+  },
+  "dynamic_params": {
+    "test_cond":{"vds_V":20,"id_A":20,"vgs_V":10},
+    "qgs_nC":{"typ":6.7,"max":10},
+    "qgs2_nC":{"min":null,"typ":null,"max":null},
+    "qgd_nC":{"typ":3,"max":6},
+    "switching_curves":{
+      "pre_miller_nC":[[0,0],[1,1.54],[2,3.08],[3,4.62],[4,6.16],[4.35,6.7]],
+      "transfer":[
+        {"tj_C":-55,"points":[[0.5,3.9],[5,4.22],[10,4.35],[20,4.54],[40,4.78],[60,5],[80,5.18],[100,5.34]]},
+        {"tj_C":25,"points":[[0.5,3.65],[5,4],[10,4.2],[20,4.4],[40,4.68],[60,4.92],[80,5.15],[100,5.35]]},
+        {"tj_C":175,"points":[[0.5,3],[5,3.55],[10,3.78],[20,4.05],[40,4.48],[60,4.82],[80,5.13],[100,5.38]]}
+      ]
+    }
+  }
+}
+
+基线 src/modules/mosSelector/physics/switchingCurves.ts 的 currentEdge() 约第 147 行直接用 transfer 的参考终点 4.40 V 查询只到 4.35 V 的 pre_miller_nC，导致 useQ=false。即使实际工况完全覆盖，也会因参考点查询失败而跳过 Qg 形状积分。
+注意 resolveMosParams() 仍可由 6.70−4.62 得到 Qgs2_typ≈2.08 nC。要分别报告“Qgs2 的来源”和“电流沿积分使用的曲线”。Fig.14 给出电荷区间定义，2.08 nC 是读图估值。
+
+二、扩充数据结构与导入
+
+文件 src/modules/mosSelector/physics/switchingCurves.ts
+在 SwitchingCurves 接口保留原字段，并增加以下可选成员。下文类型与函数放在同一模块，复用原有 Point、curveValue 和 gateRamp。
+
+  vth_vs_tj?: ThresholdRow[];
+  gate_charge_sets?: GateSet[];
+
+动态参数路径统一使用 dynamic_params.switching_curves。新增字段默认 []。Vth 每行给出绝对阈值，支持某一列缺失。GateSet.points 使用 [Vgs_V,Qg_nC]，仅到平台起点。不同 Vds 对应的 Qgd 用平台两端横坐标之差单独记录。不能从平台前点列推算平台宽度。
+
+在 readCurves() 的字段白名单、解析和返回对象中同步加入新字段。校验规则如下。
+1. 有效温度允许负数。温度行按 tj_C 排序，拒绝重复温度。每行至少有一个正的有限阈值，同一行有数据的列应满足 min≤typ≤max。逐列跳过 null，保留原始缺失状态。单点仅在该温度命中。
+2. 栅电荷组按 (tj_C,id_A,vds_V) 去重。电流、电压及已填写的 qgd_nC 须为有限正数。用原 points(raw,name,true) 校验至少两个点，横纵坐标严格递增。校验末点电压与 plateau_V 相符，允许读图舍入差，超限时提示具体组及端点。本方案要求平台起点作为曲线末点，先核实图中端点再录入。
+3. 解析前区分缺失、空数组与非法值。错误要返回器件型号、路径和原因。检查 jsonImport.ts 的 normalizeMosfetDevice、projectFile.ts 的读写、器件库复制及导出能往返保存。旧 JSON 中缺少新字段时沿用已有数据。
+
+三、核心参考代码（可单独运行，合入时保留项目已有的 Point 和 curveValue）
+
+--- TS BEGIN ---
+type Point = [number, number];
+type Corner = 'min' | 'typ' | 'max';
+type ThresholdRow = { tj_C: number } & Partial<Record<Corner, number | null>>;
+type GateSet = {
+  tj_C: number;
+  id_A: number;
+  vds_V: number;
+  plateau_V: number;
+  points: Point[];
+  qgd_nC?: number | null;
+};
+
+function curveValue(rows: Point[], x: number): number | undefined {
+  if (!rows.length || x < rows[0][0]) return;
+  if (x === rows[0][0]) return rows[0][1];
+  for (let i = 1; i < rows.length; i++) {
+    const [a, b] = rows[i - 1];
+    const [c, d] = rows[i];
+    if (x <= c) return b + (d - b) * (x - a) / (c - a);
+  }
+}
+
+function thresholdAt(rows: ThresholdRow[], corner: Corner, tj: number,
+                     at25: number, tcMv: number) {
+  const samples: Point[] = [];
+  for (const row of rows) {
+    const v = row[corner];
+    if (v != null && Number.isFinite(v)) samples.push([row.tj_C, v]);
+  }
+  const value = curveValue(samples, tj);
+  if (value != null) return { value, source: 'Vth-Tj' };
+  return { value: at25 + (tj - 25) * tcMv / 1000, source: '温漂系数' };
+}
+
+// 输入为通过校验的升序点列。以参考阈值、平台为两个锚点，提取形状和总电荷。
+function normalizedShape(points: Point[], threshold: number, plateau: number) {
+  if (!(plateau > threshold)) return;
+  const start = curveValue(points, threshold);
+  const end = curveValue(points, plateau);
+  if (start == null || end == null || end <= start) return;
+  const shape: Point[] = [[0, 0]];
+  for (const [v, q] of points) {
+    if (v > threshold && v < plateau) {
+      shape.push([(v - threshold) / (plateau - threshold), (q - start) / (end - start)]);
+    }
+  }
+  shape.push([1, 1]);
+  return { shape, chargeNc: end - start };
+}
+
+// 仅对同一温度、同一电流的两条曲线做 Vds 插值。
+function shapeAtBus(sets: GateSet[], bus: number, id: number, tj: number, threshold: number) {
+  const group = sets.filter(s => s.id_A === id && s.tj_C === tj)
+    .sort((a, b) => a.vds_V - b.vds_V);
+  const right = group.findIndex(s => s.vds_V >= bus);
+  if (right < 0) return;
+  const b = group[right];
+  const a = b.vds_V === bus ? b : group[right - 1];
+  if (!a) return;
+  const lo = normalizedShape(a.points, threshold, a.plateau_V);
+  const hi = normalizedShape(b.points, threshold, b.plateau_V);
+  if (!lo || !hi) return;
+  const w = a === b ? 0 : (bus - a.vds_V) / (b.vds_V - a.vds_V);
+  const mix = (x: number, y: number) => x + w * (y - x);
+  const axis = [...new Set([...lo.shape, ...hi.shape].map(row => row[0]))].sort((x,y) => x-y);
+  const shape: Point[] = axis.map(u => [u, mix(curveValue(lo.shape,u)!, curveValue(hi.shape,u)!)]);
+  const qgd = a.qgd_nC != null && b.qgd_nC != null ? mix(a.qgd_nC, b.qgd_nC) : undefined;
+  return { shape, chargeNc: mix(lo.chargeNc, hi.chargeNc), qgd,
+           plateau: mix(a.plateau_V, b.plateau_V), lowV: a.vds_V, highV: b.vds_V };
+}
+
+// 把电荷形状映射回当次转移曲线电压轴。固定两个端点，避免浮点越界。
+function mapShape(shape: Point[], first: number, last: number): Point[] {
+  if (!(last > first)) throw Error('转移曲线电压跨度无效');
+  return shape.map(([u, fraction]) => {
+    const voltage = u === 0 ? first : u === 1 ? last : first + u * (last - first);
+    return [voltage, fraction];
+  });
+}
+--- TS END ---
+
+四、接入电流沿计算
+
+1. 在 transferAt() 给非零电流起点补点时，逐温度行调用 thresholdAt(rows,'typ',row.tj_C,p.vth.typ,p.vthTc)，先补点再做温度插值。若阈值高于或等于首个有效 Vgs，记录原因，避免构造反向斜率。补零点属于近似，尤其要在低电流时显示来源。
+2. currentEdge() 中保留 path、ref 及其电流插值，检查两个电压跨度均为正。在 25°C、test_cond.id_A 选取参考组。先求 shapeAtBus(sets,测试Vds,测试Id,25,参考Typ阈值)，再求工作母线组。旧单曲线用 normalizedShape(pre_miller_nC,参考Typ阈值,p.vpl.typ)。参考阈值优先使用 25°C Typ 曲线，缺失用 p.vth.typ。只有可信的平台和阈值且曲线覆盖二者才启用。这里使用 3.00 V 与 4.35 V，不能把 transfer 的 4.40 V 当作 Qg 曲线查询终点。
+3. 两组均可用时选工作组形状，只有参考组时可按参考组形状近似并记录原因。否则选旧单曲线。缺少完整曲线时保留基线电压线性电荷形状。超出 14–20 V 的工况走已校准的单曲线或既有算法，标注范围。14 V 组须从 Fig.13 独立读取，避免把 20 V 数据复制过去。
+4. 在 currentEdge() 内替换原 q0/q1、useQ、charge、ratio、knots 和 dq 对应逻辑。下列为接线片段，selected 是上述选中的 {shape,chargeNc} 或 undefined，work 和 reference 是两个 shapeAtBus 结果。
+
+  const useQ = selected != null;
+  const first = path[0][1];
+  const q: Point[] = selected ? mapShape(selected.shape, first, end) : [[first,0],[end,1]];
+  const charge = (v: number) => curveValue(q,v)!;
+  const spanRatio = (end-first)/(refEnd-ref[0][1]);
+  const useSets = !!(work && reference);
+  const usesCiss = !useSets && c != null && cRef != null && cRef > 0;
+  const busScale = work && reference ? work.chargeNc/reference.chargeNc
+    : usesCiss ? c!/cRef! : 1;
+  const ratio = spanRatio * busScale;
+
+  // 在原循环内，先按转移曲线各段，再按映射后的 Qg 折点细分
+  const knots = q.map(row => row[0]).filter(v => v > v0 && v < v1);
+  // 每段 a 到 b
+  const dq = charge(b) - charge(a);
+
+复用原有 gateRamp 得到各小段的时间和平均电流，保留原有正向、反向积分。检查 sum(dq)≈1、有效电流为正、权重在 [0,1]。欠驱或零驱动进入原 FAIL 分支。归一化形状只调分布，spanRatio 保留基线电压跨度缩放近似。不得把恒为 1 的归一化电荷差当成 Qgs2 工作点缩放比。既有 Qgs2 的 Min/Typ/Max 优先，缺失时用参考电荷差推导再应用现有容差，记录来源。多组电荷已反映 Vds 变化时跳过 Ciss 比例，避免重复修正。返回实际 usesCiss。
+
+五、WCCA 温度、平台与电压沿
+
+文件 src/modules/mosSelector/wccaEngine.ts 和 physics/switchingCurves.ts
+
+1. 用同一函数解析阈值，明确区分转移曲线的 Typ 补点与驱动的 WCCA 角点。calcGateCurrents 中沿用已有 gateCorner 选择，CC 慢关断可能选 min。曲线有效时取目标温度该列绝对值，避免再叠加温漂。仅有旧数据时保留原驱动逻辑。currentEdge() 原 th = pl - ... 会覆盖阈值，启用温度曲线时直接传入对应阈值，并用 gate(v) 将 path 映射到 [th,pl]。calcShootThroughWcca() 的 vThWorst 使用最高结温 min 列，缺失时沿用原系数与下限。审计显示实际使用的列及来源。
+2. 动态平台沿用基线 Vpl_corner + (end−refEnd)。两组平台均有效时再加 work.plateau−reference.plateau。同步更新欠驱校核 vplCheck、有效充放电电流、延时及相关 gateRamp。避免重复计算温度位移。若 Vth≥Vpl 或驱动余量不足，给出明确诊断。
+3. Qgd 的工作点与参考组均有独立的有效 qgd_nC 时，用 Qgd_corner × work.qgd/reference.qgd 替代 Crss 电荷比。Crss 覆盖工作母线时仍用于计算 kV=∫V·C(V)dV/(Vbus·∫C(V)dV)，阻性负载保留特殊面积系数。多组 Qgd 不足时依次使用原 Crss 积分比、原平方根缩放。将电荷比和波形系数拆开返回，避免两次乘电压修正。统一更新 evaluateOperatingPoint 和 calcShootThroughWcca 中的最大、最小 Qgd 计算。
+4. RL 分开求开通谷值和关断峰值。三相对每个发生硬换流的瞬时电流求解，按全周期平均，报告各模型实际使用点数。检查半桥单侧吞脉冲、对管最快开通、标称并联与偏流、PWM 可行占空比搜索的调用。保留同步低边既有损耗归属。示波器若仍用线性沿重建，显示近似模型提示，避免将其作为独立精度验证。
+
+六、JSON 模板、器件库与公式审计
+
+src/modules/mosSelector/presets.ts 的 AI_EXTRACTION_PROMPT 加入以下提示，目标 JSON 的 switching_curves 中增加 "vth_vs_tj": [] 和 "gate_charge_sets": []。
+
+“读取 Fig.10 的温度阈值曲线或同类图，每行格式为 { "tj_C":25, "min":2.4, "typ":3, "max":3.6 }。各温度按原图提取，注明估读。Fig.13 的各 Vds 曲线分组记录 tj_C、id_A、vds_V、plateau_V、points、qgd_nC。原图横轴是 Qg，输出点序为 [Vgs_V,Qg_nC]，仅包含至平台起点的上升段。平台横向宽度可估读为 qgd_nC，无法分辨时填 null。Fig.14 仅作定义。读图值与表格值分别保留，在 extraction_audit.notes 记录图号、条件及估读范围。无可靠曲线填 []。”
+
+src/components/mosSelector/LibraryTab.tsx 的 CurveEditor 增加阈值表、分组曲线表与编辑默认值。展示温度、Vds、Id、平台电压、点数、起止电压、电荷单位。同步设备复制、JSON 文件批量导入、工程重开。校验失败保留编辑草稿。
+
+在步骤 2、5、直通校验及导出报告显示实际数据来源。建议的审计文案如下。
+“转移参考 25°C / 20 A / 4.40 V，Qg 平台 4.35 V，参考差 −50 mV。已按阈值与平台两端归一化。Qgs2_typ 由 6.70−4.62 推得 2.08 nC。”
+同时显示开通及关断各自的 Id、V换流、Ig、Qgs2、k、时间、功耗和频率。记录未启用原因，例如“175°C 超出 25–125°C”或“Qg 末点 4.00 V 低于平台 4.35 V”。避免固定文案掩盖实际使用的模型。
+
+七、验收条件
+
+在 src/modules/mosSelector/switchingCurves.test.ts 追加回归测试，走 parseImportedMosJson → evaluateDevice → steps。建议覆盖以下情形。
+1. 用第一节的数据，25°C、20 A、20 V、单管感性负载、恒流且未限流。应命中 Id-Vgs + Qg + Ciss（需同时提供覆盖 20 V 的 Ciss 曲线）。Qgs2_typ≈2.08 nC，测试点 ratio≈1。4.40 V 映射到电荷终点 1。线性近似下权重约 0.201，允许 0.002 读图及舍入偏差。不能把特定 Max 工况的 0.21360 写成固定系数。
+2. 构造非线性电荷形状，验证改变中间 Qg 点会改变 k，参考总电荷维持一致。缩短末点至 4.0 V，应回退并显示原因。空数组、重复点、负电容、非法温度及零驱动分别测试。
+3. 用合成 14 V、20 V 两组数据，17 V 的平台和 Qgd 应取两端平均值。验证 14 V、20 V 精确命中，范围外回退，混合电流或温度的组不得跨条件插值。检查电荷比与 Ciss 缩放只生效一次。
+4. 温度精确命中、插值、缺列与范围外回退。负温度正确排序。高温直通校验取 min，CC 慢关断和 VR 分别检查。旧数据无新增字段可加载，缺少全部曲线时原有测试通过。
+5. 测试半桥高低边、RL、三相、PWM 时序失败及并联。人工核对同一工况、同一通道的 P_sw = P_sw,V + P_sw,I。未取得完整原工况前，1.8969 W 不能作为验收目标。
+6. 执行 npm run lint、npx tsx --test "src/modules/mosSelector/*.test.ts"、npm run build。在浏览器验证导入、编辑、保存、重开、公式明细。提交修改文件清单、测试结果及旧版与新版同工况对照。模型精度需用真实波形或双脉冲数据另行验证。

@@ -133,6 +133,7 @@ export const AI_EXTRACTION_PROMPT = `你是一名资深汽车电子硬件工程�
 
 8. dynamic_params.switching_curves 仅录入图中可读的典型点。crss_pF、coss_pF、ciss_pF 均为 [[Vds(V),电容(pF)], ...]，按对数坐标实际刻度读取，低压拐点加密，尽量覆盖零压至测试电压及应用电压。qoss_test_V 填 Qoss 的实际测试电压。
 9. transfer 按相同 Vds 的转移特性逐温度提取，格式 [{"tj_C":25,"points":[[Id(A),Vgs(V)], ...]}]。包含 25°C、尽量接近零电流的起点及测试电流。pre_miller_nC 为测试条件下米勒平台前的 [[Vgs(V),Qg(nC)], ...]，不含平台水平段。各曲线至少两点，横坐标递增，转移和电荷曲线纵坐标递增。无图或看不清时填 []，请在 notes 记录读图条件，严禁虚构曲线。
+10. 读取 Fig.10 的温度阈值曲线或同类图，填入 vth_vs_tj，每行格式为 { "tj_C":25, "min":2.4, "typ":3, "max":3.6 }。各温度按原图提取，注明估读。Fig.13 的各 Vds 曲线分组记录在 gate_charge_sets，包含 tj_C、id_A、vds_V、plateau_V、points、qgd_nC。原图横轴是 Qg，输出点序为 [Vgs_V,Qg_nC]，仅包含至平台起点的上升段。平台横向宽度可估读为 qgd_nC，无法分辨时填 null。Fig.14 仅作定义。读图值与表格值分别保留，在 extraction_audit.notes 记录图号、条件及估读范围。无可靠曲线填 []。
 
 【目标 JSON 模板】
 {
@@ -170,7 +171,8 @@ export const AI_EXTRACTION_PROMPT = `你是一名资深汽车电子硬件工程�
     "qgs_nC":      { "min": null, "typ": 18, "max": null },
     "switching_curves": {
       "crss_pF": [], "coss_pF": [], "ciss_pF": [],
-      "qoss_test_V": null, "transfer": [], "pre_miller_nC": []
+      "qoss_test_V": null, "transfer": [], "pre_miller_nC": [],
+      "vth_vs_tj": [], "gate_charge_sets": []
     },
     "qgs2_nC":     { "min": null, "typ": 7.5, "max": null },
     "qgd_nC":      { "min": null, "typ": 14, "max": 21 },

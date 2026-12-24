@@ -254,7 +254,7 @@ export function normalizeMosfetDevice(raw: UnknownRecord): MosfetDevice {
       ),
     },
     dynamic_params: {
-      switching_curves: readCurves(rawDyn.switching_curves),
+      switching_curves: readCurves(rawDyn.switching_curves, { partNumber: partNumberStr || undefined }),
       test_cond: {
         vds_V: absOrNull(toNumOrNull(pickKey(rawDynCond, ['vds_V', 'vds', 'Vds']))),
         id_A: absOrNull(toNumOrNull(pickKey(rawDynCond, ['id_A', 'id', 'Id']))),
@@ -605,7 +605,8 @@ export function parseImportedMosJson(rawInput: string): ParseResult {
     try {
       normalized = normalizeMosfetDevice(item);
     } catch (error) {
-      return { devices: [], warnings, error: `第 ${i+1} 条器件曲线无效，${String(error)}` };
+      const msg = error instanceof Error ? error.message : String(error);
+      return { devices: [], warnings, error: `第 ${i + 1} 条器件曲线无效：${msg}` };
     }
     const key = normalized.meta.part_number.toLowerCase();
     const existingIdx = seenParts.get(key);

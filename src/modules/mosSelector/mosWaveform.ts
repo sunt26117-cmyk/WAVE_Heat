@@ -95,6 +95,22 @@ export function resolveMosInput(device: MosfetDevice, cfg: OperatingConfig, opti
   if (st?.applicable && anyBridgeEdges && st.overall !== 'PASS') {
     warnings.push(`跨通道最坏情况校核 · 时序 ${st.timingStatus}（裕量 ${st.tMarginNs.toFixed(1)} ns）· 米勒 ${st.millerStatus}。波形未模拟误导通电流。`);
   }
+  const sc = p.curves;
+  if (
+    anyBridgeEdges &&
+    sc &&
+    (sc.crss_pF?.length ||
+      sc.coss_pF?.length ||
+      sc.ciss_pF?.length ||
+      sc.transfer?.length ||
+      sc.pre_miller_nC?.length ||
+      sc.gate_charge_sets?.length ||
+      sc.vth_vs_tj?.length)
+  ) {
+    warnings.push(
+      '示波器波形按分段线性/等效沿近似重建，仅作时序与形态示意，不作为非线性开关曲线模型的独立精度验证。',
+    );
+  }
   const buildGate = (ch: ChannelResult): WaveInput['gate'] => ({
     drive: ch.gd.vgsEff,
     threshold: ch.gd.vthEff,
